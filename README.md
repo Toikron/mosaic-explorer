@@ -6,12 +6,14 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0b1830?style=for-the-badge&logo=windows11&logoColor=6ABAF1" alt="Windows 10 | 11">
   <img src="https://img.shields.io/badge/built_with-Rust-0b1830?style=for-the-badge&logo=rust&logoColor=76C6AF" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/UI-Direct2D%20native-0b1830?style=for-the-badge&logo=directx&logoColor=6ABAF1" alt="Native Direct2D UI">
+  <img src="https://img.shields.io/badge/UI-NSH%20native-0b1830?style=for-the-badge&logo=windows11&logoColor=6ABAF1" alt="Native NSH UI">
   <img src="https://img.shields.io/badge/languages-75-0b1830?style=for-the-badge&logo=googletranslate&logoColor=76C6AF" alt="75 languages">
 </p>
 
 <p align="center">
   <b>⚡ Blazingly fast. Tiny memory. Instant search.</b><br>
+  <b>Mosaic Explorer</b> is <a href="https://github.com/FrCynda/Mosaic">Mosaic</a> (by FrCynda) with its user interface rebuilt on
+  <a href="https://github.com/longbridge/nsh">NSH (Native Shell)</a>. Not affiliated with Longbridge or with the original Mosaic project.<br>
   <b>Mosaic</b> is a fast file explorer for Windows 10 and 11, built around a search engine: an Explorer replacement and an alternative to Everything.<br>
   It reads your NTFS drives straight from the Master File Table,
   keeps up with every change through the USN journal, and answers searches across <b>millions of files in milliseconds</b>.<br>
@@ -56,7 +58,7 @@ Folders, drives, <kbd>Win</kbd>+<kbd>E</kbd> and every Save / Open window in eve
 <td valign="top">
 
 **Small, on purpose.**
-One 9.5 MB native app. No Electron, no web view, no GUI framework. It starts in under half a second and the window sits around 50 MB.
+One ~27 MB native app. No Electron, no web view. It starts in under half a second and the window sits around 50 MB.
 
 </td>
 <td valign="top">
@@ -87,7 +89,7 @@ Measured on a Windows 11 PC with a 1 TB NVMe system drive. The times are median 
 | **0** | rescans after startup: changes stream in from the USN journal |
 | **< 0.4 s** | from launch to a window on screen |
 | **≈ 50 MB** | of memory for the window, with the index in a separate service |
-| **9.5 MB** | for the whole app: native Win32 and Direct2D, no browser engine, no GUI framework |
+| **~27 MB** | for the whole app: a native NSH window, no browser engine |
 
 ## ✨ Features
 
@@ -175,7 +177,7 @@ Measured on a Windows 11 PC with a 1 TB NVMe system drive. The times are median 
 <td valign="top">
 
 ### 🪶 Light on memory and your SSD
-- A native Win32 + Direct2D/DirectWrite window: no browser engine inside
+- A native window built with [NSH](https://github.com/longbridge/nsh) (Native Shell): no browser engine inside
 - Every window is a thread of one process, as Explorer's are: the GPU driver and DLLs are paid once
 - 24-byte index records; the on-disk cache is zstd-compressed and loads in one read
 - Index changes are **appended** to a small log every 5 minutes, only when something changed
@@ -252,7 +254,7 @@ flowchart LR
         CQ --> TAN[("tantivy<br/>content index")]
     end
     subgraph GUI["mosaic.exe · native window"]
-        UI["Direct2D UI<br/>tabs · panes · previews"] --> Q["query parser"]
+        UI["NSH UI<br/>tabs · panes · previews"] --> Q["query parser"]
         UI --> TH["mosaic-thumbs.exe<br/>shell icons and thumbnails"]
         UI --> SB[("Explorer's folder views<br/>ShellBags")]
         Q --> KV[("hash + metadata caches<br/>snapshot + append log")]
@@ -271,7 +273,7 @@ flowchart LR
 
 ## 📦 Install
 
-1. Download **`MosaicSetup.exe`** from the [latest release](https://github.com/FrCynda/Mosaic/releases/latest), or [build it](#%EF%B8%8F-build-from-source) with one command.
+1. Download **`MosaicSetup.exe`** from the [latest release](https://github.com/Toikron/mosaic-explorer/releases/latest), or [build it](#%EF%B8%8F-build-from-source) with one command.
 2. Run it and pick an **icon preset**: 11 color themes, each in two styles.
 3. Accept the one admin prompt. It installs the background index service that reads the file table.
 4. Type. Name search is ready once the drive is read; content indexing then continues quietly in the background.
@@ -280,11 +282,11 @@ Mosaic then opens your folders and Save/Open windows in place of Explorer's. Bot
 
 ## 🛠️ Build from source
 
-Requires **Rust** (stable, MSVC toolchain) and **[Inno Setup 6](https://jrsoftware.org/isinfo.php)**. [ImageMagick](https://imagemagick.org) is only needed to re-render the icon presets.
+Requires **Rust** (MSVC toolchain; developed with `nightly-2026-11-13`) and **[Inno Setup 6](https://jrsoftware.org/isinfo.php)**. [ImageMagick](https://imagemagick.org) is only needed to re-render the icon presets.
 
 ```powershell
-git clone https://github.com/FrCynda/Mosaic.git
-cd Mosaic
+git clone https://github.com/Toikron/mosaic-explorer.git
+cd mosaic-explorer
 .\build.ps1                                    # release build + installer -> dist\MosaicSetup.exe
 cargo test --release --bin mosaic-wrapper      # the test suite
 .\tools\gen-presets.ps1                        # optional: re-render icons/presets from icons/presets-src/*.svg
@@ -309,16 +311,10 @@ src/
 ├─ direct.rs           folders outside the index: shares, USB, WSL, This PC, Network
 ├─ recent.rs           recent files and folders
 ├─ shellbags.rs        Explorer's per-folder views, read and written
-├─ native.rs           the Win32 / Direct2D window: list, grid, status bar, views
-├─ native_tabs.rs      tabs, groups, panes, layouts, workspaces, shortcuts
-├─ native_side.rs      the sidebar: places, bookmarks, recent, drives
-├─ native_save.rs      Mosaic in place of Save / Open / Select folder windows
-├─ native_apps.rs      which programs' file windows Mosaic answers
-├─ native_preview.rs   image, video, audio and text previews
-├─ native_icons.rs     folder content previews and shortcut arrows
-├─ native_drop.rs      drag and drop
-├─ native_themes.rs    the theme picker
-├─ native_help.rs      search option help and the date picker
+├─ ui/                 the window, built with NSH: list, grid, tabs, panes, sidebar, previews, menus, dialogs,
+│                      the Save / Open window (docs/nsh-port.md)
+├─ support.rs          settings, folder views, exe copies and icons, formatting, clipboard
+├─ support_save.rs     Mosaic in place of Save / Open / Select folder windows: the watcher
 ├─ shell.rs            shell integration: icons, context menu, shortcuts, terminals
 ├─ i18n.rs             loads the UI languages
 └─ lang/               one text file per language
@@ -339,3 +335,10 @@ See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for all licenses.
 [MIT](LICENSE).
 
 <p align="center"><sub>Made with Rust, for people with too many files.</sub></p>
+
+## Credits and license
+
+- **Mosaic** by [FrCynda](https://github.com/FrCynda/Mosaic): the search engine, the index service, and everything
+  outside `src/ui/` (MIT). Its NTFS engine is in turn adapted from [AllTheThings](https://github.com/xin-521/AllTheThings) (MIT).
+- **Mosaic Explorer** (Toikron): the user interface in `src/ui/`, rebuilt on [NSH](https://github.com/longbridge/nsh) (Apache-2.0, by Longbridge).
+- Released under the MIT License (see `LICENSE`); third-party notices in `THIRD-PARTY-NOTICES.md`.

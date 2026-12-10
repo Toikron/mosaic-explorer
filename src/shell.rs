@@ -47,7 +47,7 @@ pub fn windows_thumbnail(path: &str, size: i32, icon_only: bool) -> Option<Vec<u
     HELPER.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            let exe = crate::native::thumbs_exe().or_else(|_| std::env::current_exe()).ok()?;
+            let exe = crate::support::thumbs_exe().or_else(|_| std::env::current_exe()).ok()?;
             *slot = Command::new(exe)
                 .arg("--shell-helper")
                 .stdin(std::process::Stdio::piped())

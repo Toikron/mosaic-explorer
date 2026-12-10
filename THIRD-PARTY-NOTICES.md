@@ -9,6 +9,12 @@ permissive license** (MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0, Unlicense, CC0-1
 Unicode-3.0). None require this application's own source to be disclosed or redistributed
 under the same terms. Nothing in the shipped binary is GPL/LGPL-licensed.
 
+## User interface framework
+
+The window is built with **NSH (Native Shell)** by Longbridge (<https://github.com/longbridge/nsh>), used as a
+dependency (`nsh-core`, `nsh-base`, `nsh-platform-windows`, unmodified), licensed under the Apache License,
+Version 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>). Copyright 2026 Longbridge.
+
 ## Adapted code
 
 The NTFS filename-search engine (`src/application/`, `src/domain/`, `src/infrastructure/`) is

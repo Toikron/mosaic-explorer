@@ -407,7 +407,7 @@ fn index_file(path: &str, mtime: i64, size: i64) -> bool {
         return forget(path);
     }
     // a failed read drops the old text (no longer what the file says); unmarked, it's tried again next scan
-    let Ok(exe) = crate::native::content_exe().or_else(|_| std::env::current_exe()) else { return forget(path) };
+    let Ok(exe) = crate::support::content_exe().or_else(|_| std::env::current_exe()) else { return forget(path) };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--extract").arg(path);
     let Some(out) = run_capped(cmd, EXTRACT_TIMEOUT, EXTRACT_MAX) else { return forget(path) };

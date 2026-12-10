@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 //! Mosaic: dark UI on an NTFS MFT/USN search engine. The engine (application/, domain/, infrastructure/) is
-//! adapted from AllTheThings (MIT, Swatto); the window is drawn natively (native*.rs).
+//! adapted from AllTheThings (MIT, Swatto); the window is NSH (ui/).
 mod application;
 mod backend;
 mod contentindex;
@@ -14,9 +14,11 @@ mod infrastructure;
 mod kvlog;
 mod metadata;
 mod recent;
-mod native;
+mod support;
 mod shell;
 mod shellbags;
+mod theme;
+mod ui;
 mod update;
 
 use std::collections::{HashMap, VecDeque};
@@ -144,7 +146,7 @@ fn build_query(q: &str, cat: &str, meta: &str) -> String {
 }
 
 // ---- search command -----------------------------------------------------------------------------------------
-#[derive(Deserialize, Clone, PartialEq)]
+#[derive(Deserialize, Clone, PartialEq, Debug, Default)]
 struct SearchArgs {
     q: String,
     cat: String,
@@ -461,7 +463,7 @@ fn admin(arg: &str) -> i32 {
             let dst = PathBuf::from(SVC_DIR).join("mosaic-index.exe");
             let me = std::env::current_exe().map_err(|e| e.to_string())?;
             // its own name and icon in Task Manager
-            let copy = || native::stamp(&me, &dst, "Mosaic Filename Index", native::index_icons(std::path::Path::new(SVC_DIR)));
+            let copy = || support::stamp(&me, &dst, "Mosaic Filename Index", support::index_icons(std::path::Path::new(SVC_DIR)));
             let mut copied = copy();
             for _ in 0..40 {
                 // the stopped service's process can hold the exe open for a moment after it reports Stopped
@@ -652,10 +654,10 @@ fn main() {
     if let Some(k) = std::env::args().position(|a| a == "--dist") {
         let dir = std::env::args().nth(k + 1).unwrap_or_else(|| "dist".into());
         let choice: Vec<(String, String)> = std::env::args().skip(k + 2).filter_map(|a| a.split_once('=').map(|(r, n)| (r.to_string(), n.to_string()))).collect();
-        std::process::exit(i32::from(native::dist(std::path::Path::new(&dir), &choice).is_err()));
+        std::process::exit(i32::from(support::dist(std::path::Path::new(&dir), &choice).is_err()));
     }
     if std::env::args().any(|a| a == "--dialogs") {
-        native::save::watch_main();
+        support::save::watch_main();
         return;
     }
     if std::env::args().any(|a| a == "--shell-menu") {
@@ -682,22 +684,12 @@ fn main() {
     std::thread::spawn(|| {
         ext_info();
     });
-    let named_native = std::env::current_exe().is_ok_and(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("mosaic")));
-    if named_native || args.iter().any(|a| a == "--native") {
-        native::app_id("local.mosaic.native");
-        native::run();
+    // a dev build (another exe name): run as mosaic.exe, a copy with its own name and icon; the copy failing
+    // (read-only folder, or the copy running and locked) runs here instead
+    let named = std::env::current_exe().is_ok_and(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("mosaic")));
+    if !named && support::native_exe().and_then(|p| std::process::Command::new(p).args(&args[1..]).spawn()).is_ok() {
         return;
     }
-    // started under another name (a dev build): run as mosaic.exe, a copy with its own name and icon
-    {
-        match native::native_exe().and_then(|p| std::process::Command::new(p).args(&args[1..]).spawn()) {
-            Ok(_) => return,
-            Err(_) => {
-                // exe copy failed (read-only folder, or the copy is running and locked): run here instead
-                native::app_id("local.mosaic.native");
-                native::run();
-                return;
-            }
-        }
-    }
+    support::app_id("local.mosaic.native");
+    ui::run(args.clone());
 }

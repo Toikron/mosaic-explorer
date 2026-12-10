@@ -1,6 +1,6 @@
-//! Updates: the newest release of FrCynda/Mosaic on GitHub, looked up with the curl.exe Windows ships, now and
+//! Updates: the newest release of Toikron/mosaic-explorer on GitHub, looked up with the curl.exe Windows ships, now and
 //! every few hours. What the user chose about it (remind later, skip a version, never check) is kept in
-//! `%LOCALAPPDATA%\Mosaic\update.json`. The window that shows it all is `native_update.rs`.
+//! `%LOCALAPPDATA%\Mosaic\update.json`. The window that shows it all is `ui/dialogs/update.rs`.
 
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-const API: &str = "https://api.github.com/repos/FrCynda/Mosaic/releases/latest";
+const API: &str = "https://api.github.com/repos/Toikron/mosaic-explorer/releases/latest";
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -146,7 +146,7 @@ fn fetch() -> Option<Info> {
     let asset = v["assets"].as_array()?.iter().find(|a| a["name"] == "MosaicSetup.exe");
     let field = |k: &str| asset.and_then(|a| a[k].as_str()).unwrap_or_default().to_string();
     // only our own repository's release downloads are ever run; the version names a file, so only plain characters
-    let installer = Some(field("browser_download_url")).filter(|u| u.starts_with("https://github.com/FrCynda/Mosaic/releases/download/")).unwrap_or_default();
+    let installer = Some(field("browser_download_url")).filter(|u| u.starts_with("https://github.com/Toikron/mosaic-explorer/releases/download/")).unwrap_or_default();
     let version: String = s("tag_name").trim_start_matches(['v', 'V']).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect();
     Some(Info { version, notes: plain(&s("body")), installer, page: s("html_url"), date: s("published_at").chars().take(10).collect(), sha256: field("digest").trim_start_matches("sha256:").to_lowercase() })
 }
