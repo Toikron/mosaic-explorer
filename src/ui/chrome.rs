@@ -68,10 +68,12 @@ pub(crate) fn window(win: WinId) -> impl IntoElement {
         // the window's keys (`keys.rs`): bindings wherever the focus is, and what reaches the window unbound
         .on_key_down(move |e: &KeyEvent| super::keys::on_raw_key(win, e))
         // the mouse's back / forward buttons, anywhere in the window (`WM_APPCOMMAND`): the focused pane's history
+        // (a click let go outside the search box: the address shown as text gives way to its parts again)
         .on_mouse_up(move |e: &MouseEvent| {
             let back = match e.button {
                 Some(MouseButton::Back) => true,
                 Some(MouseButton::Forward) => false,
+                Some(MouseButton::Left | MouseButton::Right) => return super::address::clicked(win, e.page_position.x.0, e.page_position.y.0),
                 _ => return,
             };
             if let Some(p) = state::focus_untracked(win) {
@@ -171,6 +173,20 @@ fn tools(wd: f32) -> Tools {
 thread_local! {
     /// Each window's toggle buttons (`toggle_ref`).
     static TOGGLE_REFS: std::cell::RefCell<std::collections::HashMap<(WinId, usize), ElementRef>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Each window's toolbar top, in window points (`search_rect`).
+    static TOOL_Y: std::cell::RefCell<std::collections::HashMap<WinId, f32>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Where the toolbar's boxes sit in it: centred in the card, (head_h - 1 - menu_h - box_h) / 2 below its top.
+fn box_top() -> f32 {
+    ((TOOL_H - 1.0 - BOX_H) / 2.0).floor()
+}
+
+/// Window `win`'s search box, in window points (the address's parts are hit there: drops, menus switching).
+pub(crate) fn search_rect(win: WinId) -> Option<state::Rect> {
+    let y = TOOL_Y.with(|t| t.borrow().get(&win).copied())?;
+    let l = untracked(|| tools(win_w(win)));
+    Some(state::Rect::new(l.search.0, y + box_top(), l.search.1, BOX_H))
 }
 
 /// The toolbar's toggle `k` of window `win` (`TOGGLES`' index; 6 = Timestamps), when it is shown (not dropped for
@@ -225,11 +241,12 @@ pub(crate) fn flip(win: WinId, k: usize) {
 
 fn toolbar(win: WinId) -> impl IntoElement {
     let lay = computed(move || tools(win_w(win)));
-    // boxes sit centred in the card: (head_h - 1 - menu_h - box_h) / 2 below its top
-    let top = ((TOOL_H - 1.0 - BOX_H) / 2.0).floor();
+    let top = box_top();
     let mut v = view()
         .relative()
         .h(px(TOOL_H))
+        // a child of the window's root: its top is the window's
+        .on_layout(move |r: &Bounds<Points>| TOOL_Y.with(|t| _ = t.borrow_mut().insert(win, r.origin.y.0)))
         .bg(c(|t| t.card))
         .child(view().absolute().top(px(0.0)).left(px(0.0)).right(px(0.0)).h(px(1.0)).bg(c(|t| t.line)))
         .child(view().absolute().bottom(px(0.0)).left(px(0.0)).right(px(0.0)).h(px(1.0)).bg(c(|t| t.line)));
@@ -308,6 +325,12 @@ fn nav_button(win: WinId, dir: Nav, x: f32, top: f32) -> impl IntoElement {
                 Nav::Fwd => search::go_hist(p, false),
             }
         })
+        // right-clicked, Back / Forward: the places it goes to, nearest first, as Explorer's (`hist_menu`)
+        .on_context_menu(move |e: &ContextMenuEvent| {
+            if dir != Nav::Up {
+                hist_menu(win, dir == Nav::Back, e.page_position.x.0, e.page_position.y.0);
+            }
+        })
         // hot (a hand) even while it can't go, as the old toolbar
         .cursor(Cursor::Pointer)
         .tooltip(tip_of(move || {
@@ -334,11 +357,24 @@ fn nav_button(win: WinId, dir: Nav, x: f32, top: f32) -> impl IntoElement {
         )
 }
 
+/// Back's (or Forward's) right-click: the places it goes to, nearest first. ponytail: the last 15.
+fn hist_menu(win: WinId, back: bool, x: f32, y: f32) {
+    let Some(p) = state::focus_untracked(win) else { return };
+    let items: Vec<super::menu::Item> = search::hist_steps(p, back)
+        .iter()
+        .take(15)
+        .enumerate()
+        .map(|(k, q)| super::menu::Item::new(super::tabs::place_name(q), move || search::go_hist_by(p, back, k + 1)))
+        .collect();
+    super::menu::show(win, super::menu::At::Point { x, y, above: y }, items, super::menu::Opts::default());
+}
+
 fn search_box(win: WinId, lay: Memo<Tools>, top: f32) -> impl IntoElement {
     let focused = signal(false);
-    let cs = BOX_H - 6.0;
     let field = element_ref();
     super::keys::set_search_ref(win, field);
+    super::address::follow(win);
+    let box_w = computed(move || lay.with(|l| l.search.1));
     view()
         .absolute()
         .top(px(top))
@@ -354,15 +390,18 @@ fn search_box(win: WinId, lay: Memo<Tools>, top: f32) -> impl IntoElement {
         .child(
             nsh_core::element::input()
                 .absolute()
-                .left(px(7.0))
+                // the old edit: right of the folder's parts (else 8 in), up to the copy button (in the
+                // border-inset box: 5 + its width from the right)
+                .left(move || px(super::address::text_left(win, box_w.get())))
                 .top(px(0.0))
                 .bottom(px(0.0))
-                // the old edit: 8 in, `box - 14 - cs` wide (in the border-inset box: 5 + cs from its right)
-                .right(px(5.0 + cs))
-                .value(move || arg(win, |a| a.q.clone()))
-                .on_change(move |v: &str| {
-                    if let Some(p) = state::focus_untracked(win) {
-                        search::set_query(p, v);
+                .right(move || px(5.0 + super::address::copy_w(win)))
+                .value(move || super::address::shown(win))
+                .on_change(move |v: &str| super::address::typed(win, v))
+                // a double-click in the empty box, a folder listed: its path as text
+                .on_press(move |e: &PressEvent| {
+                    if e.clicks == 2 && super::address::box_text(win).is_empty() && super::address::has_parts(win) {
+                        super::address::raw_box(win);
                     }
                 })
                 .font_family(super::metrics::FONT)
@@ -379,17 +418,25 @@ fn search_box(win: WinId, lay: Memo<Tools>, top: f32) -> impl IntoElement {
                 .on_blur(move || {
                     super::keys::search_focus(win, false);
                     // a menu took the keyboard for a while: the box still has it, as a Win32 menu left it
-                    focused.set(super::menu::took_focus(win));
+                    let menu = super::menu::took_focus(win);
+                    focused.set(menu);
+                    if !menu {
+                        super::address::cook(win, false); // left: the path's parts again
+                    }
                 }),
         )
-        .child(copy_path(win, lay, cs))
+        // the folder it searches in: its path's parts, left of the words
+        .child(super::address::parts(win, box_w))
+        .child(copy_path(win, lay))
 }
 
 /// The copy button at the search box's right end, shown while a folder is listed (`Hit::CopyPath`): two sheets,
 /// the front one over the back one's corner. Its room is always kept, so nothing moves when it comes and goes.
-fn copy_path(win: WinId, lay: Memo<Tools>, cs: f32) -> impl IntoElement {
+fn copy_path(win: WinId, lay: Memo<Tools>) -> impl IntoElement {
     let hot = signal(false);
+    let cs = BOX_H - 6.0;
     let here = move || focus(win).and_then(search::here);
+    let copied = move || super::address::copied(win);
     let (s, o) = (9.0, 3.0);
     let x0 = ((cs - s - o) / 2.0).floor();
     let col = move || hex(if hot.get() { now().text } else { now().muted });
@@ -408,12 +455,12 @@ fn copy_path(win: WinId, lay: Memo<Tools>, cs: f32) -> impl IntoElement {
     view()
         .absolute()
         // in the box's border-inset coordinates: 3 from its right end and top
-        .left(move || px(lay.with(|l| l.search.1) - 3.0 - cs - 1.0))
+        .left(move || px(lay.with(|l| l.search.1) - 3.0 - super::address::copy_w(win) - 1.0))
         .top(px(2.0))
-        .w(px(cs))
+        .w(move || px(super::address::copy_w(win)))
         .h(px(cs))
         .rounded(px(4.0))
-        .bg(move || hex(now().hl).opacity(if hot.get() { 1.0 } else { 0.0 }))
+        .bg(move || hex(now().hl).opacity(if hot.get() || copied() { 1.0 } else { 0.0 }))
         .opacity(move || if here().is_some() { 1.0_f32 } else { 0.0 })
         .pointer_events(move || if here().is_some() { PointerEvents::Auto } else { PointerEvents::None })
         .on_mouse_enter(move |_: &MouseEvent| hot.set(true))
@@ -427,11 +474,23 @@ fn copy_path(win: WinId, lay: Memo<Tools>, cs: f32) -> impl IntoElement {
                 let ok = run_on_main_thread(move || unsafe { crate::support::clip_text(std::ptr::null_mut(), &d) }).await.unwrap_or(false);
                 if ok {
                     super::actions::flash(win, crate::i18n::t("status.path_copied").into());
+                    super::address::note_copied(win);
                 }
             });
         })
-        .child(sheet(0.0, false))
-        .child(sheet(o, true))
+        // just clicked: "Copied" in its place for a moment
+        .child(
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .items_center()
+                .justify_center()
+                .opacity(move || if copied() { 1.0_f32 } else { 0.0 })
+                .pointer_events(PointerEvents::None)
+                .child(label(|| SharedString::from(crate::i18n::t("history.copied"))).text_color(c(|t| t.text))),
+        )
+        .child(sheet(0.0, false).opacity(move || if copied() { 0.0_f32 } else { 1.0 }))
+        .child(sheet(o, true).opacity(move || if copied() { 0.0_f32 } else { 1.0 }))
 }
 
 fn filter_box(win: WinId, lay: Memo<Tools>, top: f32) -> impl IntoElement {

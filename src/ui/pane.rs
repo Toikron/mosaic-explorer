@@ -1847,7 +1847,7 @@ fn tile(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool 
         data.with(|r| {
             r.as_ref().map(|r| {
                 let details: Vec<&str> = [r.ty.as_str(), r.size_s.as_str(), r.date.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
-                format!("{}\n{}", r.path, details.join(" · "))
+                format!("{}\n{}", r.path, details.join(" - "))
             })
         })
         .unwrap_or_default()

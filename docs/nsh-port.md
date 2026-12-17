@@ -214,3 +214,19 @@ Reference: a local clone of https://github.com/longbridge/nsh at the rev pinned 
   (`row_at`): a thumb dragged to row 5 000 000 froze the window (the old UI froze the same way). Rows on screen now
   come from `search::row_shown`, which asks for a missing page on a thread (30 ms later, only if still on screen)
   and bumps the result generation when it lands; `row_at` stays synchronous for actions (rename, selection, ...).
+
+## 2026-12-17: 1.4.0's address bar
+
+- `ui/address.rs` (1.4's `crumbs` / `set_box` / `raw_box` / `cook_box` / `crumb_popup`): the folder the search box
+  searches in is shown as its path's parts left of the words (This PC first, a leading `…` for the ones folded away
+  for room), square full-height hover and press (fading over 0.18 s); a part goes there, its › lists its subfolders
+  (This PC's: the drives; a find box past 15), pointing at another part while one is open switches menus
+  (`menu::Opts::over`). Ctrl+L, F4, Ctrl+A with a folder listed, or a double-click in the empty box show the address
+  as text, all selected; Enter goes to a folder typed (else searches the text), Esc / leaving the box / a click
+  elsewhere puts the parts back; words typed over the path search everywhere as typed. Files dropped onto a part go
+  into it (`drop.rs` `Spot::Crumb`, lit while over it, undoable; the window comes to the front first). Back /
+  Forward right-clicked list their places (`search::hist_steps`, `go_hist_by`). The copy button says "Copied" for
+  1.2 s. Ctrl+F / F3 still select the box's words. Middle dots and em dashes Mosaic wrote are hyphens (title
+  "folder - Mosaic"); a searchable menu's box says Search.
+- Different: the address as text gives way on a button's release outside the box (NSH reports no raw mouse-down
+  to the root), where the old one did on the press.

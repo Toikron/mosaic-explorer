@@ -265,7 +265,7 @@ fn body(info: Rc<Info>, close: Rc<dyn Fn()>) -> AnyElement {
     v = v.child(at(tx, 18.0, WIDTH - tx, lh(17.0)).child(line(t("update.title").replace("{v}", &info.version), 17.0, true).text_color(col(|t| t.text))));
     let mut have = t("update.have").replace("{c}", &update::current());
     if !info.date.is_empty() {
-        have = format!("{have} · {}", t("update.released").replace("{d}", &info.date));
+        have = format!("{have} - {}", t("update.released").replace("{d}", &info.date));
     }
     v = v.child(at(tx, lay.sub, WIDTH - tx, lh(12.0)).child(line(have, 12.0, false).text_color(col(|t| t.muted))));
     // what's new: each change on its own, a green dot before it

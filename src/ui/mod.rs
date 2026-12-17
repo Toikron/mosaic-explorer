@@ -7,6 +7,7 @@
 //! (sidebar), `preview` (preview panel), `dialogs` (the dialog windows), `theme`, `metrics`, `paint`.
 
 mod actions;
+mod address;
 mod chrome;
 mod context;
 mod dialogs;
