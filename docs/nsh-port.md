@@ -214,3 +214,15 @@ Reference: a local clone of https://github.com/longbridge/nsh at the rev pinned 
   (`row_at`): a thumb dragged to row 5 000 000 froze the window (the old UI froze the same way). Rows on screen now
   come from `search::row_shown`, which asks for a missing page on a thread (30 ms later, only if still on screen)
   and bumps the result generation when it lands; `row_at` stays synchronous for actions (rename, selection, ...).
+
+## 2026-12-17: Mosaic 1.4.0's list and item changes ported
+
+- Edit > Select none / Invert selection; View > Show file name extensions (`show_ext`), Item check boxes
+  (`checks`); Search > Type in the list to search (`type_search`; off, a letter typed in the list jumps to the next
+  item starting so, as Explorer); Details columns Created, Accessed, Attributes (`cols` now 6 widths, `col_off`;
+  header right-click picks the columns); Group by ▸ on empty space (`group`: headings are rows of their own in
+  `search.rs`' pages, `row_of`/`group_rows`/`heads_in` map items and rows); Paste shortcut; a selection renamed
+  together (`name (1)`, `name (2)`…); small jumbo icons drawn at their own size; files cut to the clipboard drawn
+  faded (the clipboard's sequence number looked at with the index's poll: up to 0.5 s late for a cut made in
+  Explorer); drops onto a .zip or a shortcut handed to the file's own shell drop target (`drop.rs`: the app's
+  thread names the file under the drag, the UI thread binds and drives its `IDropTarget`).

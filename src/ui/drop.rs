@@ -4,6 +4,9 @@
 //! Copied or moved by the shell (`fileops::transfer`, its progress and questions), never through the clipboard.
 //! A tab held over for a moment opens, a folder held over opens in its pane. Onto a program or script (.exe, .bat…)
 //! runs it with the files as its arguments, as Explorer does; onto the sidebar's Bookmarks, they are bookmarked.
+//! Onto a file the shell takes drops on itself (a .zip, a shortcut: its type's DropHandler), handed to that file's
+//! own drop target, as Explorer does: the app's thread names the file under the drag, the UI thread asks the shell
+//! for its target and lets it say what the drop does.
 //!
 //! The window's OLE drop target (`IDropTarget`, in place of NSH's own) runs on the UI thread: it hands each point
 //! (in window points) to the app's thread, which knows the layout and the rows, and waits a moment for the answer
@@ -18,7 +21,10 @@ use std::sync::{mpsc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
+use windows::Win32::Foundation::POINTL;
 use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT};
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::IDropTargetHelper;
 use windows_sys::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
 
@@ -63,8 +69,10 @@ static INBOX: LazyLock<(Mutex<mpsc::Sender<Msg>>, Mutex<mpsc::Receiver<Msg>>)> =
     let (tx, rx) = mpsc::channel();
     (Mutex::new(tx), Mutex::new(rx))
 });
-/// The app's answer to ask `seq`: the effect, the words.
-static ANSWER: LazyLock<(Mutex<(u64, u32, Option<Say>)>, Condvar)> = LazyLock::new(|| (Mutex::new((0, DROPEFFECT_NONE, None)), Condvar::new()));
+/// The app's answer to ask `seq`: the effect, the words, and a file under the drag whose own shell drop target (if
+/// its type has one) takes the drop instead.
+type Answer = (u32, Option<Say>, Option<String>);
+static ANSWER: LazyLock<(Mutex<(u64, Answer)>, Condvar)> = LazyLock::new(|| (Mutex::new((0, (DROPEFFECT_NONE, None, None))), Condvar::new()));
 static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Each window's HWND (the owner of a transfer's progress and questions).
 static HWNDS: LazyLock<Mutex<HashMap<WinId, isize>>> = LazyLock::new(Default::default);
@@ -75,19 +83,19 @@ fn post(m: Msg) {
 
 /// Ask the app's thread what a drag at this point does, waiting a moment for the answer (its last one, if late:
 /// the app may itself be waiting on this thread).
-fn ask(win: WinId, x: f32, y: f32, keys: u32, allowed: u32, drop: bool) -> (u32, Option<Say>) {
+fn ask(win: WinId, x: f32, y: f32, keys: u32, allowed: u32, drop: bool) -> Answer {
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let a = Ask { win, x, y, keys, allowed, seq };
     post(if drop { Msg::Drop(a) } else { Msg::Over(a) });
     let (m, cv) = &*ANSWER;
     let g = m.lock().unwrap_or_else(|e| e.into_inner());
     let (g, _) = cv.wait_timeout_while(g, Duration::from_millis(60), |g| g.0 < seq).unwrap_or_else(|e| e.into_inner());
-    (g.1, g.2.clone())
+    g.1.clone()
 }
 
-fn answer(seq: u64, eff: u32, say: Option<Say>) {
+fn answer(seq: u64, a: Answer) {
     let (m, cv) = &*ANSWER;
-    *m.lock().unwrap_or_else(|e| e.into_inner()) = (seq, eff, say);
+    *m.lock().unwrap_or_else(|e| e.into_inner()) = (seq, a);
     cv.notify_all();
 }
 
@@ -136,18 +144,16 @@ fn handle(m: Msg) {
             }
             OVER.with(|o| *o.borrow_mut() = Some(Over { win, files, spot: None, since: Instant::now(), sprung: false }));
         }
-        Msg::Over(a) => {
-            let (e, say) = drag_over(&a);
-            answer(a.seq, e, say);
-        }
+        Msg::Over(a) => answer(a.seq, drag_over(&a)),
         Msg::Leave => {
             if let Some(o) = OVER.with(|o| o.borrow_mut().take()) {
                 super::side::dropping(o.win, false);
             }
         }
         Msg::Drop(a) => {
-            let (e, say) = drag_over(&a);
-            answer(a.seq, e, say);
+            let r = drag_over(&a);
+            let e = r.0;
+            answer(a.seq, r);
             let Some(o) = OVER.with(|o| o.borrow_mut().take()) else { return };
             super::side::dropping(o.win, false);
             if let (Some(spot), true) = (o.spot, e != DROPEFFECT_NONE) {
@@ -220,8 +226,14 @@ fn pane_dir(id: PaneId) -> Option<String> {
     state::pane_untracked(id).and_then(|p| search::listed_dir(&p.args.q))
 }
 
-/// Where a drag at (x, y) in window `win` (window points) points (`spot_at`).
-fn spot_at(win: WinId, x: f32, y: f32, files: &[String]) -> Option<Spot> {
+/// Where a drag at (x, y) in window `win` (window points) points (`spot_at`), and a file there the shell may take the
+/// drop on itself (a .zip, a shortcut: the UI thread asks; the spot is where the drop goes if it can't).
+fn spot_at(win: WinId, x: f32, y: f32, files: &[String]) -> (Option<Spot>, Option<String>) {
+    let mut file = None;
+    let spot = spot_or_file(win, x, y, files, &mut file);
+    (spot, file)
+}
+fn spot_or_file(win: WinId, x: f32, y: f32, files: &[String], file: &mut Option<String>) -> Option<Spot> {
     let lay = tabs::lay_memo(win).get_untracked();
     if lay.side.w > 0.0 && lay.side.contains(x, y) && super::side::over_marks(win, x - lay.side.x, y - lay.side.y) {
         return Some(Spot::Mark);
@@ -240,10 +252,17 @@ fn spot_at(win: WinId, x: f32, y: f32, files: &[String]) -> Option<Spot> {
         .then(|| super::pane::item_at(id, x - r.x, ly))
         .flatten()
         .and_then(|i| search::row_at(id, i))
-        .and_then(|row| (row.is_dir || runnable(&row.path)).then(|| (row.path.clone(), row.is_dir)));
+        .filter(|row| !row.head)
+        .map(|row| (row.path, row.is_dir));
     match item {
-        Some((f, false)) => (!files.iter().any(|d| same(d, &f))).then_some(Spot::Run(f)),
-        Some((d, _)) => Some(Spot::Item(id, d)),
+        Some((d, true)) => Some(Spot::Item(id, d)),
+        Some((f, false)) if !files.iter().any(|d| same(d, &f)) && runnable(&f) => Some(Spot::Run(f)),
+        Some((f, false)) => {
+            if !files.iter().any(|d| same(d, &f)) {
+                *file = Some(f);
+            }
+            Some(Spot::Pane(id, pane_dir(id)?))
+        }
         None => Some(Spot::Pane(id, pane_dir(id)?)),
     }
 }
@@ -258,14 +277,14 @@ fn spot_dir(win: WinId, s: &Spot) -> Option<String> {
 
 /// A drag moved to a point: a tab or folder held over opened. Returns the drop's effect and the words for under
 /// the dragged image ("Move to Documents") (`drag_over`).
-fn drag_over(a: &Ask) -> (u32, Option<Say>) {
-    let Some(mut o) = OVER.with(|o| o.borrow_mut().take()) else { return (DROPEFFECT_NONE, None) };
+fn drag_over(a: &Ask) -> Answer {
+    let Some(mut o) = OVER.with(|o| o.borrow_mut().take()) else { return (DROPEFFECT_NONE, None, None) };
     let win = a.win;
     if o.win != win {
         super::side::dropping(o.win, false);
         (o.win, o.spot) = (win, None);
     }
-    let spot = spot_at(win, a.x, a.y, &o.files);
+    let (spot, file) = spot_at(win, a.x, a.y, &o.files);
     if spot != o.spot {
         super::side::dropping(win, spot == Some(Spot::Mark));
         (o.spot, o.since, o.sprung) = (spot.clone(), Instant::now(), false);
@@ -304,19 +323,25 @@ fn drag_over(a: &Ask) -> (u32, Option<Say>) {
         (None, _) | (_, DROPEFFECT_NONE) => None,
         (Some(Spot::NewTab), _) => Some((6, t("drop.new_tab").to_string(), String::new())), // DROPIMAGE_LABEL: words only
         (Some(Spot::Mark), _) => Some((4, t("drop.bookmark").to_string(), String::new())),  // DROPIMAGE_LINK
-        (Some(Spot::Run(f)), _) => Some((1, t("drop.open").replace("{name}", "%1"), std::path::Path::new(f).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
-        (Some(s), e) => {
-            let name = spot_dir(win, s).map_or(String::new(), |d| tabs::place_name(&search::browse_q(&d)));
-            let (img, key) = match e {
-                DROPEFFECT_MOVE => (2, "drop.move"), // DROPIMAGE_MOVE: the shell's arrow
-                DROPEFFECT_LINK => (4, "drop.link"),
-                _ => (1, "drop.copy"),
-            };
-            Some((img, t(key).replace("{name}", "%1"), name))
-        }
+        (Some(Spot::Run(f)), _) => Some((1, t("drop.open").replace("{name}", "%1"), file_name(f))),
+        (Some(s), e) => say_for(e, spot_dir(win, s).map_or(String::new(), |d| tabs::place_name(&search::browse_q(&d)))),
     };
     OVER.with(|x| *x.borrow_mut() = Some(o));
-    (eff, say)
+    (eff, say, file)
+}
+
+fn file_name(p: &str) -> String {
+    std::path::Path::new(p).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
+}
+/// The words under the dragged image for effect `e` into the place named `name`.
+fn say_for(e: u32, name: String) -> Option<Say> {
+    let (img, key) = match e {
+        DROPEFFECT_NONE => return None,
+        DROPEFFECT_MOVE => (2, "drop.move"), // DROPIMAGE_MOVE: the shell's arrow
+        DROPEFFECT_LINK => (4, "drop.link"),
+        _ => (1, "drop.copy"),
+    };
+    Some((img, t(key).replace("{name}", "%1"), name))
 }
 
 /// What was dropped, done (`dropped`).
@@ -471,6 +496,9 @@ struct Shown {
     data: Option<IDataObject>,
     helper: Option<IDropTargetHelper>,
     said: Option<Say>,
+    /// The last file asked for its shell drop target, and the answer; the one the drag is over now.
+    bound: Option<(String, Option<IDropTarget>)>,
+    entered: Option<IDropTarget>,
 }
 thread_local!(static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) });
 
@@ -543,7 +571,7 @@ unsafe fn describe(data: &IDataObject, say: &Option<Say>) {
         GlobalFree(h);
     }
 }
-/// The drag left or dropped: its image off this window, its words cleared.
+/// The drag left or dropped: its image off this window, its words cleared, a file's shell target left.
 unsafe fn done(o: Option<Shown>) {
     let Some(o) = o else { return };
     if let (Some(d), Some(_)) = (&o.data, &o.said) {
@@ -552,6 +580,52 @@ unsafe fn done(o: Option<Shown>) {
     if let Some(h) = &o.helper {
         let _ = h.DragLeave();
     }
+    if let Some(t) = &o.entered {
+        let _ = t.DragLeave();
+    }
+}
+
+/// The shell's own drop target for file `f`, if its type has one (a .zip, a shortcut); the last one asked is kept,
+/// as the drag asks again at every move.
+fn shell_target(f: &str, bound: &mut Option<(String, Option<IDropTarget>)>) -> Option<IDropTarget> {
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, BHID_SFUIObject};
+    if bound.as_ref().is_none_or(|b| b.0 != f) {
+        let w: Vec<u16> = f.encode_utf16().chain([0]).collect();
+        let t = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(windows::core::PCWSTR(w.as_ptr()), None).and_then(|i| i.BindToHandler(None, &BHID_SFUIObject)) };
+        *bound = Some((f.to_string(), t.ok()));
+    }
+    bound.as_ref()?.1.clone()
+}
+/// Shell target `t` told the drag is over it, entered first if it isn't `was` (which is left). Returns its effect.
+unsafe fn shell_over(t: &IDropTarget, was: Option<IDropTarget>, data: &IDataObject, keys: u32, pt: Pointl, allowed: u32) -> u32 {
+    let mut e = DROPEFFECT(allowed);
+    let pt = POINTL { x: pt.x, y: pt.y };
+    let ok = if was.as_ref() == Some(t) {
+        t.DragOver(MODIFIERKEYS_FLAGS(keys), pt, &mut e)
+    } else {
+        if let Some(w) = was {
+            let _ = w.DragLeave();
+        }
+        t.DragEnter(data, MODIFIERKEYS_FLAGS(keys), pt, &mut e)
+    };
+    if ok.is_ok() {
+        e.0
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
+/// The shell target for the file the app's thread named under the drag (`spot_at`), from the drag's own cache.
+fn target_for(file: &Option<String>) -> Option<IDropTarget> {
+    let f = file.as_ref()?;
+    let mut bound = SHOWN.with(|o| o.borrow_mut().as_mut().and_then(|o| o.bound.take()));
+    let t = shell_target(f, &mut bound);
+    SHOWN.with(|o| {
+        if let Some(o) = o.borrow_mut().as_mut() {
+            o.bound = bound;
+        }
+    });
+    t
 }
 
 unsafe extern "system" fn enter(this: *mut Target, data: *mut c_void, keys: u32, pt: Pointl, eff: *mut u32) -> i32 {
@@ -567,7 +641,7 @@ unsafe extern "system" fn enter(this: *mut Target, data: *mut c_void, keys: u32,
         let _ = h.DragEnter(windows::Win32::Foundation::HWND((*this).hwnd as _), d, &wpt(pt), windows::Win32::System::Ole::DROPEFFECT(*eff));
     }
     post(Msg::Enter((*this).win, fs));
-    SHOWN.with(|o| *o.borrow_mut() = Some(Shown { data, helper, said: None }));
+    SHOWN.with(|o| *o.borrow_mut() = Some(Shown { data, helper, said: None, bound: None, entered: None }));
     over(this, keys, pt, eff)
 }
 unsafe extern "system" fn over(this: *mut Target, keys: u32, pt: Pointl, eff: *mut u32) -> i32 {
@@ -576,15 +650,32 @@ unsafe extern "system" fn over(this: *mut Target, keys: u32, pt: Pointl, eff: *m
         return 0;
     }
     let (x, y) = to_window((*this).hwnd, pt);
-    let (e, say) = ask((*this).win, x, y, keys, *eff, false);
-    *eff = e;
+    let allowed = *eff;
+    let (mut e, mut say, file) = ask((*this).win, x, y, keys, allowed, false);
     // outside the borrow: the source may be another process
-    let Some((data, helper, changed)) = SHOWN.with(|o| {
+    let Some((data, helper, was)) = SHOWN.with(|o| o.borrow_mut().as_mut().map(|o| (o.data.clone(), o.helper.clone(), o.entered.take()))) else { return 0 };
+    // a file the shell takes drops on itself: its own target says what the drop does
+    let entered = match (target_for(&file), &data) {
+        (Some(t), Some(d)) => {
+            e = shell_over(&t, was, d, keys, pt, allowed);
+            say = say_for(e, file_name(file.as_deref().unwrap_or_default()));
+            Some(t)
+        }
+        _ => {
+            if let Some(w) = was {
+                let _ = w.DragLeave();
+            }
+            None
+        }
+    };
+    *eff = e;
+    let Some(changed) = SHOWN.with(|o| {
         let mut o = o.borrow_mut();
         let o = o.as_mut()?;
+        o.entered = entered;
         let changed = o.said != say;
         o.said.clone_from(&say);
-        Some((o.data.clone(), o.helper.clone(), changed))
+        Some(changed)
     }) else {
         return 0;
     };
@@ -604,16 +695,88 @@ unsafe extern "system" fn leave(_: *mut Target) -> i32 {
     done(o);
     0
 }
-unsafe extern "system" fn drop_in(this: *mut Target, _: *mut c_void, keys: u32, pt: Pointl, eff: *mut u32) -> i32 {
-    let o = SHOWN.with(|o| o.borrow_mut().take());
-    if o.is_none() {
+unsafe extern "system" fn drop_in(this: *mut Target, data: *mut c_void, keys: u32, pt: Pointl, eff: *mut u32) -> i32 {
+    if SHOWN.with(|o| o.borrow().is_none()) {
         *eff = DROPEFFECT_NONE;
         return 0;
     }
     let (x, y) = to_window((*this).hwnd, pt);
-    let (e, _) = ask((*this).win, x, y, keys, *eff, true);
+    let allowed = *eff;
+    // onto a .zip, a shortcut…: its own target takes it whole (the copy into the archive, its progress), and its
+    // answer goes back to the source
+    let (_, _, file) = ask((*this).win, x, y, keys, allowed, false);
+    if let Some(t) = target_for(&file) {
+        let mut o = SHOWN.with(|o| o.borrow_mut().take());
+        let was = o.as_mut().and_then(|o| o.entered.take());
+        post(Msg::Leave);
+        done(o);
+        *eff = DROPEFFECT_NONE;
+        let Some(d) = windows::core::Interface::from_raw_borrowed(&data) else { return 0 };
+        let d: &IDataObject = d;
+        if was.as_ref() != Some(&t) && shell_over(&t, was, d, keys, pt, allowed) == DROPEFFECT_NONE {
+            let _ = t.DragLeave();
+            return 0;
+        }
+        let mut e = DROPEFFECT(allowed);
+        if t.Drop(d, MODIFIERKEYS_FLAGS(keys), POINTL { x: pt.x, y: pt.y }, &mut e).is_ok() {
+            *eff = e.0;
+        }
+        return 0;
+    }
+    let o = SHOWN.with(|o| o.borrow_mut().take());
+    let (e, _, _) = ask((*this).win, x, y, keys, allowed, true);
     done(o);
     // the files are moved here, not by the source: it must not delete them too
     *eff = if e == DROPEFFECT_COPY { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_dropped_on_a_zip_goes_into_it() {
+        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, BHID_DataObject};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, MSG, PM_REMOVE};
+        unsafe { windows_sys::Win32::System::Ole::OleInitialize(null_mut()) };
+        let d = std::env::temp_dir().join(format!("mosaic-zipdrop-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (f, z) = (d.join("note.txt"), d.join("box.zip"));
+        std::fs::write(&f, "hi").unwrap();
+        // an empty archive: just its end record
+        std::fs::write(&z, [b"PK\x05\x06".as_slice(), &[0; 18]].concat()).unwrap();
+        let (f, z) = (f.to_string_lossy().into_owned(), z.to_string_lossy().into_owned());
+        let w: Vec<u16> = f.encode_utf16().chain([0]).collect();
+        let data: IDataObject = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(windows::core::PCWSTR(w.as_ptr()), None).and_then(|i| i.BindToHandler(None, &BHID_DataObject)) }.unwrap();
+        let mut bound = None;
+        assert!(shell_target(&f, &mut bound).is_none(), "a .txt has none: the drop goes to its folder");
+        // a shortcut always has one (lnkfile's DropHandler)
+        let lnk = d.join("note.lnk").to_string_lossy().into_owned();
+        assert!(crate::shell::make_link(&f, &lnk));
+        assert!(shell_target(&lnk, &mut bound).is_some(), "a shortcut has a drop target");
+        // a .zip has one while Windows' own Compressed Folders opens it (not when 7-Zip or the like has taken .zip)
+        let Some(t) = shell_target(&z, &mut bound) else {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        };
+        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let pt = Pointl { x: 0, y: 0 };
+        // as OLE drives it: entered and moved over with the button down, dropped with it up
+        assert_ne!(unsafe { shell_over(&t, None, &data, 1, pt, all) }, DROPEFFECT_NONE);
+        assert_ne!(unsafe { shell_over(&t, Some(t.clone()), &data, 1, pt, all) }, DROPEFFECT_NONE);
+        let mut e = DROPEFFECT(all);
+        unsafe { t.Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 0, y: 0 }, &mut e) }.unwrap();
+        // the copy runs on the shell's own thread, calling back into this one: its messages pumped, as the app's are
+        let inside = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut m: MSG = unsafe { std::mem::zeroed() };
+            while unsafe { PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                unsafe { DispatchMessageW(&m) };
+            }
+            std::fs::read(&z).is_ok_and(|b| b.windows(8).any(|w| w == b"note.txt"))
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(inside, "note.txt is in the zip");
+    }
 }

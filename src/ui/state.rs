@@ -434,13 +434,23 @@ pub(crate) struct Prefs {
     pub smooth: bool,
     pub folded: bool,
     pub folder_color: bool,
+    /// File names with their extension (off: `report` for `report.pdf`, as Explorer can).
+    pub show_ext: bool,
+    /// Item check boxes: on the items pointed at or selected, clicked to add or take out one.
+    pub checks: bool,
+    /// Typing in the list goes to the search box (off: it selects the item starting so, as Explorer).
+    pub type_search: bool,
+    /// Group by: the list in groups of the column it's sorted by (when that's one of `support::GROUPS`).
+    pub grouped: bool,
     pub folder_icons: u8,
     pub folder_style: u8,
     pub link_arrow: u8,
     pub link_size: u8,
     pub browse: u8,
     pub timestamps: bool,
-    pub colw: (f64, [i32; 3]),
+    pub colw: (f64, [i32; crate::support::NCOL - 2]),
+    /// The list's columns hidden (a bit each; never Name).
+    pub col_off: u8,
     pub def_view: (bool, i32),
     pub windows: bool,
     pub show_pv: bool,
@@ -466,6 +476,10 @@ impl Prefs {
             smooth: get("smooth") == "1",
             folded: get("folded") != "0",
             folder_color: get("folder_color") == "1",
+            show_ext: get("show_ext") != "0",
+            checks: get("checks") == "1",
+            type_search: get("type_search") == "1",
+            grouped: get("group") == "1",
             folder_icons: get("folder_icons").parse().map_or(2, |v: u8| v.min(2)),
             folder_style: get("folder_style").parse().map_or(0, |v: u8| v.min(2)),
             link_arrow: get("link_arrow").parse().map_or(0, |v: u8| v.min(9)),
@@ -473,6 +487,7 @@ impl Prefs {
             browse: get("browse").parse().unwrap_or(1).min(2),
             timestamps: get("timestamps") == "1",
             colw: crate::support::parse_cols(&get("cols")),
+            col_off: get("col_off").parse().map_or(crate::support::COLS_OFF, |v: u8| v & !1),
             def_view: (get("view") != "list", size),
             windows: get("windows_view") == "1",
             show_pv: get("preview") != "0",
@@ -505,17 +520,21 @@ impl Prefs {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
         let a = &self.toggles;
         let mut m: HashMap<String, String> = self.rest.clone();
-        let (f, [s, t, mo]) = self.colw;
         for (k, v) in [
             ("view", (if self.def_view.0 { "grid" } else { "list" }).to_string()),
             ("size", self.def_view.1.to_string()),
             ("windows_view", (self.windows as u8).to_string()),
             ("preview", (self.show_pv as u8).to_string()),
             ("pvw", self.pv_w.to_string()),
-            ("cols", format!("{f:.4},{s},{t},{mo}")),
+            ("cols", format!("{:.4},{}", self.colw.0, self.colw.1.map(|w| w.to_string()).join(","))),
+            ("col_off", self.col_off.to_string()),
             ("smooth", (self.smooth as u8).to_string()),
             ("folded", (self.folded as u8).to_string()),
             ("folder_color", (self.folder_color as u8).to_string()),
+            ("show_ext", (self.show_ext as u8).to_string()),
+            ("checks", (self.checks as u8).to_string()),
+            ("type_search", (self.type_search as u8).to_string()),
+            ("group", (self.grouped as u8).to_string()),
             ("folder_icons", self.folder_icons.to_string()),
             ("folder_style", self.folder_style.to_string()),
             ("link_arrow", self.link_arrow.to_string()),
@@ -583,7 +602,10 @@ pub(crate) struct Result {
     pub seq: u64,
     /// What the rows on screen came from (pages are fetched with these).
     pub shown: Option<SearchArgs>,
+    /// Rows: the result's items, and Group by's headings among them.
     pub matches: usize,
+    /// Group by's headings among the rows (not items).
+    pub groups: usize,
     /// Bumped whenever the rows change (bindings that show rows read it).
     pub gen: u64,
     pub error: Option<String>,

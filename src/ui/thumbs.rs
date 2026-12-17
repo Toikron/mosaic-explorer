@@ -104,7 +104,7 @@ pub(crate) fn want(id: PaneId) {
     let mut seen = HashSet::new();
     // (key, path, icon only, a shortcut shown as what it opens, Both's kind folder and kind)
     let want: Vec<(String, String, bool, bool, Option<(String, u8)>)> = (r0 * per..((r1 + 1) * per).min(g.matches))
-        .filter_map(|i| search::row_shown(id, i))
+        .filter_map(|i| search::row_shown(id, i).filter(|r| !r.head))
         .filter_map(|r| {
             let own = icons::is_own(&r.path, &r.name, r.is_dir, in_list);
             let tkey = icons::type_key(&r.name, r.is_dir);

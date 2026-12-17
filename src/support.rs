@@ -56,25 +56,166 @@ pub(crate) fn filters() -> [(&'static str, &'static str); 9] {
         (t("filter.video"), "video"),
     ]
 }
-pub(crate) fn col_defs() -> [(&'static str, &'static str); 5] {
-    [(t("col.name"), "name"), (t("col.path"), "path"), (t("col.size"), "size"), (t("col.type"), "type"), (t("col.modified"), "mtime")]
+/// The list's columns: Name, Path, then the fixed-width ones.
+pub(crate) const NCOL: usize = 8;
+pub(crate) fn col_defs() -> [(&'static str, &'static str); NCOL] {
+    [
+        (t("col.name"), "name"),
+        (t("col.path"), "path"),
+        (t("col.size"), "size"),
+        (t("col.type"), "type"),
+        (t("col.modified"), "mtime"),
+        (t("col.created"), "created"),
+        (t("col.accessed"), "accessed"),
+        (t("col.attributes"), "attributes"),
+    ]
 }
-/// Columns' default widths: Name's share of what Name and Path have together, then Size, Type, Modified (CSS px).
-const COLS_DEFAULT: (f64, [i32; 3]) = (0.7539, [71, 76, 70]);
-/// The "cols" setting ("share,size,type,modified"); the defaults if it's missing or garbled.
-pub(crate) fn parse_cols(s: &str) -> (f64, [i32; 3]) {
+/// Columns' default widths: Name's share of what Name and Path have together, then Size, Type, Modified, Created,
+/// Accessed, Attributes (CSS px).
+pub(crate) const COLS_DEFAULT: (f64, [i32; NCOL - 2]) = (0.7539, [71, 76, 70, 70, 70, 60]);
+/// Columns hidden at first (a bit each): Created, Accessed and Attributes, as in Explorer.
+pub(crate) const COLS_OFF: u8 = 0b1110_0000;
+/// The "cols" setting ("share,size,type,modified[,created,accessed,attributes]"); the defaults for what's missing,
+/// all of them if it's garbled.
+pub(crate) fn parse_cols(s: &str) -> (f64, [i32; NCOL - 2]) {
     let v: Vec<f64> = s.split(',').filter_map(|x| x.parse().ok()).collect();
-    match v[..] {
-        [f, a, b, c] if (0.05..=0.95).contains(&f) && [a, b, c].iter().all(|&x| (20.0..2000.0).contains(&x)) => (f, [a as i32, b as i32, c as i32]),
-        _ => COLS_DEFAULT,
+    let (f, ws) = match v.split_first() {
+        Some((&f, ws)) if (0.05..=0.95).contains(&f) && (ws.len() == 3 || ws.len() == NCOL - 2) && ws.iter().all(|x| (20.0..2000.0).contains(x)) => (f, ws),
+        _ => return COLS_DEFAULT,
+    };
+    let mut out = COLS_DEFAULT.1;
+    out.iter_mut().zip(ws).for_each(|(o, &w)| *o = w as i32);
+    (f, out)
+}
+/// Column widths `w` with the edge between columns `k` and `j` (the next one shown) moved `d` px: k grows as j
+/// shrinks, neither below `min`.
+pub(crate) fn col_resize(mut w: [i32; NCOL], k: usize, j: usize, d: i32, min: i32) -> [i32; NCOL] {
+    let d = d.clamp((min - w[k]).min(0), (w[j] - min).max(0));
+    w[k] += d;
+    w[j] -= d;
+    w
+}
+/// A file's name without its extension, for View > File name extensions off: `report` for `report.pdf`;
+/// `.gitignore` and `notes.` stay whole.
+pub(crate) fn stem(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(p) if p > 0 && p + 1 < name.len() => &name[..p],
+        _ => name,
     }
 }
-/// Column widths `w` with the edge after column `k` moved `d` px: column k grows as k+1 shrinks, neither below `min`.
-pub(crate) fn col_resize(mut w: [i32; 5], k: usize, d: i32, min: i32) -> [i32; 5] {
-    let d = d.clamp((min - w[k]).min(0), (w[k + 1] - min).max(0));
-    w[k] += d;
-    w[k + 1] -= d;
-    w
+/// A file's attributes as Explorer's Attributes column shows them: "RHSA" for read-only, hidden, system, archive…
+pub(crate) fn attr_letters(a: u32) -> String {
+    [(0x1, 'R'), (0x2, 'H'), (0x4, 'S'), (0x20, 'A'), (0x800, 'C'), (0x4000, 'E'), (0x400, 'L'), (0x1000, 'O')].iter().filter(|f| a & f.0 != 0).map(|f| f.1).collect()
+}
+
+/// What Group by can group by: these columns.
+pub(crate) const GROUPS: [&str; 4] = ["name", "type", "size", "mtime"];
+
+/// The group item `h` goes in, grouped by column `by`, as Explorer names them. Folders are a group of their own
+/// (they're listed first) but by type, where they're "File folder" anyway.
+pub(crate) fn group_label(by: &str, h: &crate::application::index::Hit) -> String {
+    if h.is_dir && by != "type" {
+        return t("group.folders").into();
+    }
+    match by {
+        "type" => crate::type_cache(&crate::ext_of(&h.name), h.is_dir),
+        // Explorer's size groups, by their ranges (its Tiny, Small… names left out)
+        "size" => match h.size.max(0) as u64 {
+            0 => "0 KB",
+            n if n < 16 << 10 => "0 - 16 KB",
+            n if n < 1 << 20 => "16 KB - 1 MB",
+            n if n < 128 << 20 => "1 - 128 MB",
+            n if n < 1 << 30 => "128 MB - 1 GB",
+            n if n < 4 << 30 => "1 - 4 GB",
+            _ => "> 4 GB",
+        }
+        .into(),
+        "mtime" => t(date_group(h.modified, chrono::Local::now())).into(),
+        _ => match h.name.chars().next().map(|c| c.to_ascii_uppercase()) {
+            Some('A'..='H') => "A - H".into(),
+            Some('I'..='P') => "I - P".into(),
+            Some('Q'..='Z') => "Q - Z".into(),
+            Some('0'..='9') => "0 - 9".into(),
+            _ => "#".into(),
+        },
+    }
+}
+/// The date group (a key) a time `ms` falls in, seen from `now`: today, yesterday, this week…
+pub(crate) fn date_group(ms: i64, now: chrono::DateTime<chrono::Local>) -> &'static str {
+    use chrono::Datelike;
+    let Some(d) = chrono::DateTime::from_timestamp_millis(ms).filter(|_| ms > 0).map(|t| t.with_timezone(&chrono::Local).date_naive()) else { return "group.older" };
+    let today = now.date_naive();
+    let monday = |d: chrono::NaiveDate| d - chrono::Days::new(d.weekday().num_days_from_monday() as u64);
+    let month = |d: chrono::NaiveDate| (d.year(), d.month());
+    let last_month = if today.month() == 1 { (today.year() - 1, 12) } else { (today.year(), today.month() - 1) };
+    if d >= today {
+        "help.today"
+    } else if d == today - chrono::Days::new(1) {
+        "help.yesterday"
+    } else if d >= monday(today) {
+        "help.this_week"
+    } else if d >= monday(today) - chrono::Days::new(7) {
+        "help.last_week"
+    } else if month(d) == month(today) {
+        "help.this_month"
+    } else if month(d) == last_month {
+        "help.last_month"
+    } else if d.year() == today.year() {
+        "help.this_year"
+    } else if d.year() == today.year() - 1 {
+        "help.last_year"
+    } else {
+        "group.older"
+    }
+}
+/// Row `d` of a list with headings on rows `heads` as the result's own index: `Ok(i)` an item, `Err(k)` heading `k`.
+pub(crate) fn back(heads: &[usize], d: usize) -> Result<usize, usize> {
+    let k = heads.partition_point(|&h| h <= d);
+    if k > 0 && heads[k - 1] == d {
+        Err(k - 1)
+    } else {
+        Ok(d - k)
+    }
+}
+/// The result's items in rows `a..=b` (headings left out), as a range of its own indices.
+pub(crate) fn back_range(heads: &[usize], a: usize, b: usize) -> Option<(usize, usize)> {
+    let lo = a - heads.partition_point(|&h| h < a);
+    let hi = (b + 1).checked_sub(heads.partition_point(|&h| h <= b))?.checked_sub(1)?;
+    (lo <= hi).then_some((lo, hi))
+}
+/// The new names of `paths` renamed together to `name` (a selection renamed at once: `name (1)`, `name (2)`… in
+/// list order from the one typed over, each keeping its own extension, as Explorer does), skipping names `taken`
+/// says are in use.
+pub(crate) fn numbered(name: &str, paths: &[String], taken: impl Fn(&str) -> bool) -> Vec<String> {
+    let path = std::path::Path::new;
+    let ext = |p: &str| if path(p).is_dir() { String::new() } else { path(p).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default() };
+    // the typed name with the first one's extension still on: the base is without it
+    let first = ext(&paths[0]);
+    let base = name.strip_suffix(first.as_str()).filter(|b| !first.is_empty() && !b.is_empty()).unwrap_or(name);
+    let mut n = 1;
+    paths
+        .iter()
+        .map(|p| loop {
+            let to = path(p).with_file_name(format!("{base} ({n}){}", ext(p))).to_string_lossy().into_owned();
+            n += 1;
+            if !taken(&to) || to.eq_ignore_ascii_case(p) {
+                break to;
+            }
+        })
+        .collect()
+}
+/// A shortcut in `dest` to each of `files`, named "x - Shortcut" (a free name, as Explorer picks one: saving over a
+/// shortcut already there would lose it, and undo would then delete it). The ones made.
+pub(crate) fn make_links(files: &[String], dest: &str) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|f| {
+            let name = std::path::Path::new(f).file_stem()?.to_string_lossy().into_owned();
+            let base = format!("{}\\{name} - Shortcut", dest.trim_end_matches('\\'));
+            let lnk = (1..).map(|i| if i == 1 { format!("{base}.lnk") } else { format!("{base} ({i}).lnk") }).find(|l| !std::path::Path::new(l).exists())?;
+            shell::make_link(f, &lnk).then_some(lnk)
+        })
+        .collect()
 }
 /// The classic File/Edit/View/Search/Tools/Help strip above the tab row, like a conventional desktop app's.
 pub(crate) fn menu_bar_labels() -> [&'static str; 7] {
@@ -738,20 +879,21 @@ pub(crate) unsafe fn thousands() -> Vec<u16> {
     }
 }
 
-/// Left/right edges of the Name, Path, Size, Type and Modified columns in a row `width` wide, packed left-to-right
-/// with `pad` on each side and `gap` between columns: Name takes `share` of what the `fixed`-width Size, Type and
-/// Modified leave, Path the rest. Short of room, the name comes first: Path gives way, down to `path_min` and then
-/// out, then Type, Size and Modified drop out in that order, before Name goes under `name_min`. A column out is an
-/// empty box where it would be. In RTL, the whole row mirrors (column 0 ends up flush against the right edge) while
-/// keeping each column's own width and reading-order index — callers that already treat `out[k].0` as "column k's
-/// near edge" don't need a separate RTL branch.
+/// Left/right edges of the columns ([`col_defs`]) in a row `width` wide, packed left-to-right with `pad` on each side
+/// and `gap` between columns: Name takes `share` of what the `fixed`-width others leave, Path the rest. Columns with
+/// their bit in `off` are out. Short of room, the name comes first: Path gives way, down to `path_min` and then out,
+/// then Attributes, Accessed, Created, Type, Size and Modified drop out in that order, before Name goes under
+/// `name_min`. A column out is an empty box where it would be. In RTL, the whole row mirrors (column 0 ends up flush
+/// against the right edge) while keeping each column's own width and reading-order index — callers that already
+/// treat `out[k].0` as "column k's near edge" don't need a separate RTL branch.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fit_cols(width: i32, pad: i32, gap: i32, share: f64, fixed: [i32; 3], name_min: i32, path_min: i32, rtl: bool) -> [(i32, i32); 5] {
-    let mut w = [0, 0, fixed[0], fixed[1], fixed[2]];
-    let mut on = [true; 5];
-    for out in [1, 3, 2, 4, usize::MAX] {
+pub(crate) fn fit_cols(width: i32, pad: i32, gap: i32, share: f64, fixed: [i32; NCOL - 2], off: u8, name_min: i32, path_min: i32, rtl: bool) -> [(i32, i32); NCOL] {
+    let mut w = [0; NCOL];
+    w[2..].copy_from_slice(&fixed);
+    let mut on: [bool; NCOL] = std::array::from_fn(|k| k == 0 || off & (1 << k) == 0);
+    for out in [1, 7, 6, 5, 3, 2, 4, usize::MAX] {
         let n = on.iter().filter(|&&o| o).count() as i32;
-        let fixed_w: i32 = (2..5).filter(|&k| on[k]).map(|k| w[k]).sum();
+        let fixed_w: i32 = (2..NCOL).filter(|&k| on[k]).map(|k| w[k]).sum();
         let room = (width - 2 * pad - (n - 1) * gap - fixed_w).max(0);
         (w[0], w[1]) = if on[1] {
             let name = ((room as f64 * share).round() as i32).max(name_min.min(room));
@@ -766,8 +908,8 @@ pub(crate) fn fit_cols(width: i32, pad: i32, gap: i32, share: f64, fixed: [i32; 
         on[out] = false;
     }
     let mut x = pad;
-    let mut cols = [(0, 0); 5];
-    for k in 0..5 {
+    let mut cols = [(0, 0); NCOL];
+    for k in 0..NCOL {
         if on[k] {
             cols[k] = (x, x + w[k]);
             x += w[k] + gap;
@@ -1015,22 +1157,40 @@ mod tests {
         assert_eq!(pixels(&px, 2, 2, 8).1, 2); // never enlarged
     }
 
+    /// The widths for Size, Type, Modified, with Created, Accessed and Attributes hidden (as at first).
+    fn three(s: i32, t: i32, m: i32) -> [i32; NCOL - 2] {
+        [s, t, m, 70, 70, 60]
+    }
+
     #[test]
     fn fit_cols_packs_flex_then_fixed_left_to_right() {
         // width 1000, pad 10, gap 10, fixed 150/100/100: content = 1000-20-40 = 940; Name and Path split 940-350
-        let v = fit_cols(1000, 10, 10, 0.5, [150, 100, 100], 100, 50, false);
-        assert_eq!(v, [(10, 305), (315, 610), (620, 770), (780, 880), (890, 990)]);
+        let v = fit_cols(1000, 10, 10, 0.5, three(150, 100, 100), COLS_OFF, 100, 50, false);
+        assert_eq!(v[..5], [(10, 305), (315, 610), (620, 770), (780, 880), (890, 990)]);
+        assert!(v[5..].iter().all(|c| c.0 == c.1), "the hidden ones are out: {v:?}");
         // columns are contiguous, gapped by exactly `gap`, and stay inside [pad, width-pad]
-        for w in v.windows(2) {
+        for w in v[..5].windows(2) {
             assert_eq!(w[1].0 - w[0].1, 10);
         }
     }
 
     #[test]
+    fn fit_cols_shows_the_columns_switched_on_and_drops_them_first() {
+        let fit = |width, off| fit_cols(width, 10, 10, 0.5, [85, 150, 150, 150, 150, 60], off, 180, 60, false);
+        let w = |v: [(i32, i32); NCOL]| v.map(|(a, b)| b - a);
+        // everything on and room for it: Created, Accessed, Attributes after Modified
+        assert_eq!(w(fit(1600, 0))[2..], [85, 150, 150, 150, 150, 60]);
+        // Path off: Name takes its room
+        assert_eq!(w(fit(1000, 0b10 | COLS_OFF)), [565, 0, 85, 150, 150, 0, 0, 0]);
+        // short of room, Attributes, Accessed and Created go before Type, Size and Modified
+        assert_eq!(w(fit(700, 0))[2..], [85, 150, 150, 0, 0, 0]);
+    }
+
+    #[test]
     fn fit_cols_rtl_mirrors_the_row_keeping_each_columns_width_and_index() {
         for width in [1000, 400] {
-            let ltr = fit_cols(width, 10, 10, 0.5, [85, 150, 150], 180, 60, false);
-            let rtl = fit_cols(width, 10, 10, 0.5, [85, 150, 150], 180, 60, true);
+            let ltr = fit_cols(width, 10, 10, 0.5, three(85, 150, 150), COLS_OFF, 180, 60, false);
+            let rtl = fit_cols(width, 10, 10, 0.5, three(85, 150, 150), COLS_OFF, 180, 60, true);
             // same widths, same reading-order (column 0 first), but the row is flush against the right edge
             for (&(a, b), &(c, d)) in ltr.iter().zip(&rtl) {
                 assert_eq!(b - a, d - c, "column width preserved under mirroring");
@@ -1041,20 +1201,20 @@ mod tests {
 
     #[test]
     fn fit_cols_gives_way_to_the_name_when_narrow() {
-        let fit = |width| fit_cols(width, 10, 10, 0.5, [85, 150, 150], 180, 60, false);
-        let w = |v: [(i32, i32); 5]| v.map(|(a, b)| b - a);
+        let fit = |width| fit_cols(width, 10, 10, 0.5, three(85, 150, 150), COLS_OFF, 180, 60, false);
+        let w = |v: [(i32, i32); NCOL]| v.map(|(a, b)| b - a);
         // Path shrinks first, then goes; Type, then Size go; Modified stays while Name has its minimum
-        assert_eq!(w(fit(1000)), [278, 277, 85, 150, 150]);
-        assert_eq!(w(fit(685)), [180, 60, 85, 150, 150]);
-        assert_eq!(w(fit(684)), [249, 0, 85, 150, 150]);
-        assert_eq!(w(fit(400)), [220, 0, 0, 0, 150]);
+        assert_eq!(w(fit(1000))[..5], [278, 277, 85, 150, 150]);
+        assert_eq!(w(fit(685))[..5], [180, 60, 85, 150, 150]);
+        assert_eq!(w(fit(684))[..5], [249, 0, 85, 150, 150]);
+        assert_eq!(w(fit(400))[..5], [220, 0, 0, 0, 150]);
         assert_eq!(fit(400)[4], (240, 390));
         // nothing left but the name, which takes the whole row
-        assert_eq!(w(fit(150)), [130, 0, 0, 0, 0]);
+        assert_eq!(w(fit(150)), [130, 0, 0, 0, 0, 0, 0, 0]);
         // never overlapping, whatever the width
         for width in (0..1200).step_by(7) {
             let v = fit(width);
-            for k in 0..4 {
+            for k in 0..NCOL - 1 {
                 assert!(v[k].1 <= v[k + 1].0, "{width}: {v:?}");
             }
         }
@@ -1062,14 +1222,66 @@ mod tests {
 
     #[test]
     fn column_resizing_trades_width_between_neighbours_and_keeps_a_minimum() {
-        let w = [300, 300, 85, 150, 150];
-        assert_eq!(col_resize(w, 0, 50, 40), [350, 250, 85, 150, 150]);
-        assert_eq!(col_resize(w, 2, 500, 40), [300, 300, 195, 40, 150]); // Type stops at the minimum
-        assert_eq!(col_resize(w, 2, -500, 40), [300, 300, 40, 195, 150]);
+        let w = [300, 300, 85, 150, 150, 0, 0, 0];
+        assert_eq!(col_resize(w, 0, 1, 50, 40), [350, 250, 85, 150, 150, 0, 0, 0]);
+        assert_eq!(col_resize(w, 2, 3, 500, 40), [300, 300, 195, 40, 150, 0, 0, 0]); // Type stops at the minimum
+        assert_eq!(col_resize(w, 2, 3, -500, 40), [300, 300, 40, 195, 150, 0, 0, 0]);
+        // across a hidden column: with the next one shown
+        assert_eq!(col_resize([300, 0, 85, 150, 150, 0, 0, 0], 0, 2, 20, 40), [320, 0, 65, 150, 150, 0, 0, 0]);
         // uneven shares: the flexible pair splits the room by it, the last one taking the rounding
-        let v = fit_cols(1000, 10, 10, 0.3, [150, 100, 0], 100, 50, false);
+        let v = fit_cols(1000, 10, 10, 0.3, three(150, 100, 0), COLS_OFF, 100, 50, false);
         assert_eq!((v[0].1 - v[0].0, v[1].1 - v[1].0), (207, 483));
-        assert_eq!(parse_cols("0.3,90,140,160"), (0.3, [90, 140, 160]));
+        assert_eq!(parse_cols("0.3,90,140,160"), (0.3, [90, 140, 160, 70, 70, 60]));
+        assert_eq!(parse_cols("0.3,90,140,160,1,2,3"), COLS_DEFAULT); // a width out of range: all the defaults
+        assert_eq!(parse_cols("0.3,90,140,160,80,81,82"), (0.3, [90, 140, 160, 80, 81, 82]));
+        assert_eq!(attr_letters(0x23), "RHA");
         assert_eq!(parse_cols("junk"), COLS_DEFAULT);
+    }
+
+    #[test]
+    fn stem_drops_only_a_real_extension() {
+        assert_eq!(stem("report.pdf"), "report");
+        assert_eq!(stem("archive.tar.gz"), "archive.tar");
+        assert_eq!(stem(".gitignore"), ".gitignore");
+        assert_eq!(stem("notes."), "notes.");
+        assert_eq!(stem("README"), "README");
+    }
+
+    #[test]
+    fn a_selection_renamed_together_is_numbered_keeping_each_extension() {
+        let paths: Vec<String> = [r"C:\x\a.jpg", r"C:\x\b.png", r"C:\x\c"].map(String::from).to_vec();
+        let taken = |p: &str| p == r"C:\x\Trip (2).png";
+        assert_eq!(numbered("Trip.jpg", &paths, taken), [r"C:\x\Trip (1).jpg", r"C:\x\Trip (3).png", r"C:\x\Trip (4)"]);
+        assert_eq!(numbered("Trip", &paths, |_| false), [r"C:\x\Trip (1).jpg", r"C:\x\Trip (2).png", r"C:\x\Trip (3)"]);
+    }
+
+    #[test]
+    fn group_headings_sit_between_the_items() {
+        // groups starting at items 0 and 3: rows H a b c H d e
+        let heads = [0, 4];
+        let rows: Vec<_> = (0..7).map(|d| back(&heads, d)).collect();
+        assert_eq!(rows, [Err(0), Ok(0), Ok(1), Ok(2), Err(1), Ok(3), Ok(4)]);
+        assert_eq!(back_range(&heads, 0, 6), Some((0, 4)));
+        assert_eq!(back_range(&heads, 3, 5), Some((2, 3)));
+        assert_eq!(back_range(&heads, 4, 4), None);
+        assert_eq!(back_range(&heads, 0, 0), None);
+    }
+
+    #[test]
+    fn dates_group_as_explorer_names_them() {
+        use chrono::TimeZone;
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap(); // a Thursday
+        let at = |y, m, d| chrono::Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap().timestamp_millis();
+        let g = |ms| date_group(ms, now);
+        assert_eq!(g(at(2026, 12, 10)), "help.today");
+        assert_eq!(g(at(2026, 12, 9)), "help.yesterday");
+        assert_eq!(g(at(2026, 12, 7)), "help.this_week");
+        assert_eq!(g(at(2026, 11, 30)), "help.last_week");
+        assert_eq!(g(at(2026, 12, 1)), "help.last_week");
+        assert_eq!(g(at(2026, 11, 20)), "help.last_month");
+        assert_eq!(g(at(2026, 3, 1)), "help.this_year");
+        assert_eq!(g(at(2025, 3, 1)), "help.last_year");
+        assert_eq!(g(at(2020, 3, 1)), "group.older");
+        assert_eq!(g(0), "group.older");
     }
 }

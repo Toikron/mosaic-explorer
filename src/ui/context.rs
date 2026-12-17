@@ -64,13 +64,20 @@ fn bg_extras(p: &state::Pane, pick: &Rc<Cell<Option<Pick>>>) -> Vec<Item> {
     // Paste is Explorer's view's, not the folder's menu's: here too, greyed with no files on the clipboard
     let off = unsafe { windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(15) } == 0; // CF_HDROP
     let paste = entry(t("menu.paste"), false, Act::Paste, pick).key("Ctrl+V").disabled(off);
+    let link = entry(t("menu.paste_link"), false, Act::PasteLink, pick).disabled(off);
+    let grouped = state::store().with_untracked(|s| s.prefs.grouped);
+    let mut group: Vec<Item> = col_defs().into_iter().filter(|c| crate::support::GROUPS.contains(&c.1)).map(|(l, k)| entry(l, grouped && p.args.sort == k, Act::Group(k), pick)).collect();
+    group.push(Item::sep());
+    group.push(entry(t("group.none"), !grouped, Act::Group(""), pick));
     vec![
         Item::sub(t("menubar.view"), view),
         Item::sub(t("menu.sort_by"), sort),
+        Item::sub(t("menu.group_by"), group),
         entry(t("menu.refresh"), false, Act::Refresh, pick),
         entry(t("menu.find_dupes"), false, Act::HereDupes, pick),
         Item::sep(),
         paste,
+        link,
     ]
 }
 
@@ -251,8 +258,8 @@ pub(crate) fn filters() -> [(&'static str, &'static str); 9] {
 }
 
 /// The columns, as the sort dropdown and Sort by ▸ name them (`col_defs`): (label, the search's `sort`).
-pub(crate) fn col_defs() -> [(&'static str, &'static str); 5] {
-    [(t("col.name"), "name"), (t("col.path"), "path"), (t("col.size"), "size"), (t("col.type"), "type"), (t("col.modified"), "mtime")]
+pub(crate) fn col_defs() -> [(&'static str, &'static str); crate::support::NCOL] {
+    crate::support::col_defs()
 }
 
 /// The dropdowns: the toolbar's filter, the status bar's sort (grid view), and the language list (Tools).

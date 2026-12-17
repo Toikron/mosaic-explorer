@@ -133,6 +133,8 @@ fn items(win: WinId, menu: usize) -> Vec<Item> {
             Item::new(t("menu.cut"), a(Act::Cut)).key("Ctrl+X"),
             Item::sep(),
             Item::new(t("menu.select_all"), a(Act::SelectAll)).key("Ctrl+A"),
+            Item::new(t("menu.select_none"), move || select(win, false)),
+            Item::new(t("menu.invert_sel"), move || select(win, true)),
         ],
         2 => {
             let grid = p.as_ref().is_some_and(|p| p.grid);
@@ -157,12 +159,14 @@ fn items(win: WinId, menu: usize) -> Vec<Item> {
                 Item::new(format!("{}…", t("icons.title")), move || super::dialogs::folder_icons(win)),
                 Item::sep(),
                 Item::new(t("menu.show_hidden"), move || flip_arg(win, |a| &mut a.hidden)).checked(args.hidden),
+                Item::new(t("menu.show_ext"), || flip_pref(|p| &mut p.show_ext)).checked(prefs.show_ext),
                 Item::new(t("menu.folder_color"), || {
                     state::update_prefs(|p| p.folder_color = !p.folder_color);
                     super::save();
                 })
                 .checked(prefs.folder_color),
                 Item::new(t("menu.show_system"), move || flip_arg(win, |a| &mut a.system)).checked(args.system),
+                Item::new(t("menu.checks"), || flip_pref(|p| &mut p.checks)).checked(prefs.checks),
             ]
         }
         3 => {
@@ -178,6 +182,8 @@ fn items(win: WinId, menu: usize) -> Vec<Item> {
                 Item::new(t("toolbar.content"), flip(0)).checked(args.content),
                 Item::sep(),
                 Item::new(t("toolbar.timestamps"), flip(6)).key("Alt+T").checked(prefs.timestamps),
+                Item::sep(),
+                Item::new(t("menu.type_search"), || flip_pref(|p| &mut p.type_search)).checked(prefs.type_search),
             ]
         }
         4 => vec![
@@ -219,6 +225,22 @@ fn keep(key: &str, on: bool) {
         p.rest.insert(key.to_string(), (on as u8).to_string());
     });
     super::save();
+}
+
+/// A setting on or off (View > Show file name extensions, Item check boxes; Search > Type in the list to search).
+fn flip_pref(f: fn(&mut state::Prefs) -> &mut bool) {
+    state::update_prefs(|p| {
+        let x = f(p);
+        *x = !*x;
+    });
+    super::save();
+}
+
+/// Edit > Select none, Invert selection (every item not selected, and none of those that were).
+fn select(win: WinId, invert: bool) {
+    if let Some(p) = state::focus_untracked(win) {
+        super::pane::select_some(p, invert);
+    }
 }
 
 /// Show hidden / Show system files: the focused pane's search, and the one new panes start with.
