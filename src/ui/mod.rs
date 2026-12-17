@@ -13,6 +13,7 @@ mod dialogs;
 mod drag;
 mod drop;
 mod grid;
+mod history;
 mod icons;
 mod keys;
 mod kinds;

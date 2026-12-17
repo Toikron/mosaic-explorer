@@ -214,3 +214,12 @@ Reference: a local clone of https://github.com/longbridge/nsh at the rev pinned 
   (`row_at`): a thumb dragged to row 5 000 000 froze the window (the old UI froze the same way). Rows on screen now
   come from `search::row_shown`, which asks for a missing page on a thread (30 ms later, only if still on screen)
   and bumps the result generation when it lands; `row_at` stays synchronous for actions (rename, selection, ...).
+- **1.4.0: history, undo and redo** (`ui/history.rs`, from `native_history.rs`). Every move, copy, rename, delete
+  and new folder done here goes to `%LOCALAPPDATA%\Mosaic\history.json` (same format, newest 300), shared by every
+  window. Edit > Undo (Ctrl+Z) / Redo (Ctrl+Y, also from the search box) / History… (Ctrl+H); the History window
+  (a dialog as `dialogs/`: search, day headings, icons with a kind badge, Undo per row, Clear, Done); the
+  sidebar's History section (`Kind::Hist`, "sidebar" keys `history` / `open_history`, Show > History). Ctrl+Z /
+  Ctrl+Y say what they did in a pill over the focused pane's list foot (`history::pill_view`, placed by
+  `pane.rs`); View > Undo and redo notices ("pills" setting) sends it to the status bar instead. The redo list is
+  per window; anything newly done (in any window) clears all of them. Ctrl+Z in the search box stays the box's own
+  undo (NSH does not say whether the input has anything to undo, which the old `EM_CANUNDO` check used).

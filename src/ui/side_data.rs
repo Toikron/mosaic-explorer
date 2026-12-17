@@ -19,10 +19,11 @@ pub(crate) const WIDTHS: (i32, i32) = (150, 480);
 pub(crate) enum Kind {
     Place,
     Pin,      // a folder pinned to Explorer's Quick access
-    Head(u8), // Recent files (0) / folders (1), Bookmarks (2), This PC (3), Network (4), Linux (5): its chevron
-    // folds the rows below (Bookmarks' whole row); the rest opens the place
+    Head(u8), // Recent files (0) / folders (1), Bookmarks (2), This PC (3), Network (4), Linux (5), History (6): its
+    // chevron folds the rows below (Bookmarks' whole row); the rest opens the place
     Child, // a recent file or folder, a place's drive or server, under its header
     Mark,  // a bookmarked file or folder, under Bookmarks; dropped there (never into it)
+    Hist(usize), // one of the last operations, under History: its place in the history (for Undo)
     Drive, // at the bottom, with how full it is
     Sep,
 }
@@ -48,6 +49,8 @@ pub(crate) struct Prefs {
     pub open_marks: bool,
     pub bookmarks: Vec<String>,
     pub open_places: [bool; 3], // This PC, Network, Linux unfolded
+    pub history: bool,
+    pub open_history: bool,
     pub width: i32,             // CSS px, as dragged
 }
 impl Default for Prefs {
@@ -70,6 +73,8 @@ impl Default for Prefs {
             open_marks: true,
             bookmarks: Vec::new(),
             open_places: [false; 3],
+            history: true,
+            open_history: true,
             width: WIDTH,
         }
     }
@@ -85,6 +90,7 @@ impl Prefs {
             4 => &mut self.terminals,
             5 => &mut self.drives,
             6 => &mut self.bars,
+            8 => &mut self.history,
             _ => &mut self.marks,
         }
     }
@@ -94,6 +100,7 @@ impl Prefs {
             0 => &mut self.open_files,
             1 => &mut self.open_dirs,
             2 => &mut self.open_marks,
+            6 => &mut self.open_history,
             k => &mut self.open_places[(k as usize - 3).min(2)],
         }
     }
@@ -102,6 +109,7 @@ impl Prefs {
             0 => self.open_files,
             1 => self.open_dirs,
             2 => self.open_marks,
+            6 => self.open_history,
             k => self.open_places[(k as usize - 3).min(2)],
         }
     }
@@ -367,6 +375,20 @@ pub(crate) fn build(p: &Prefs, drv: &[Item], kids: &HashMap<String, Vec<(String,
             if v.len() == n {
                 // a row that does nothing, so an open header doesn't look broken
                 v.push(Item { space: None, kind: Kind::Child, label: t("side.none_yet").into(), target: String::new(), mosaic: false, icon: String::new() });
+            }
+        }
+    }
+    // what was done last: each shown where it is now (a deleted one: the History window), the header opens it
+    if p.history {
+        v.push(Item { space: None, kind: Kind::Head(6), label: t("menu.history").into(), target: "history:".into(), mosaic: true, icon: recent_dir() });
+        if p.open_history {
+            let n = v.len();
+            v.extend(super::history::latest(p.recent_n).into_iter().map(|(label, path, at)| {
+                let target = if path.is_empty() { "history:".into() } else { format!("hist:{path}") };
+                Item { space: None, kind: Kind::Hist(at), label, target, mosaic: true, icon: if path.is_empty() { recent_dir() } else { path } }
+            }));
+            if v.len() == n {
+                v.push(Item { space: None, kind: Kind::Child, label: t("status.nothing_undo").into(), target: String::new(), mosaic: false, icon: String::new() });
             }
         }
     }

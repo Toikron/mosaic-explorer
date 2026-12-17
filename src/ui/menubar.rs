@@ -129,6 +129,10 @@ fn items(win: WinId, menu: usize) -> Vec<Item> {
             Item::new(t("menu.exit"), move || super::tabs::close_window(win)).key("Alt+F4"),
         ],
         1 => vec![
+            Item::new(t("menu.undo"), a(Act::Undo)).key("Ctrl+Z"),
+            Item::new(t("menu.redo"), a(Act::Redo)).key("Ctrl+Y"),
+            Item::new(format!("{}…", t("menu.history")), a(Act::History)).key("Ctrl+H"),
+            Item::sep(),
             Item::new(t("menu.copy"), a(Act::Copy)).key("Ctrl+C"),
             Item::new(t("menu.cut"), a(Act::Cut)).key("Ctrl+X"),
             Item::sep(),
@@ -163,6 +167,7 @@ fn items(win: WinId, menu: usize) -> Vec<Item> {
                 })
                 .checked(prefs.folder_color),
                 Item::new(t("menu.show_system"), move || flip_arg(win, |a| &mut a.system)).checked(args.system),
+                Item::new(t("menu.pills"), super::history::toggle_pills).checked(super::history::pills_on()),
             ]
         }
         3 => {

@@ -1,8 +1,7 @@
 //! What a menu item, a key or a button does to the selection or the folder on screen (`native.rs`: `Act`, `act`,
-//! `undo`, `did`, `Undo`, `note_paste`, `new_folder`, `clip_read`, `clip_text`, `confirm`), and the status bar's
-//! text (`flash`, `status`). Renaming in place is `rename.rs`'s.
+//! `note_paste`, `new_folder`, `clip_read`, `clip_text`, `confirm`), and the status bar's text
+//! (`flash`, `status`). Renaming in place is `rename.rs`'s.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -39,6 +38,8 @@ pub(crate) enum Act {
     Refresh,
     SelectAll,
     Undo,
+    Redo,
+    History,
     View(i32), // grid tile size, 0: the list
     Sort(&'static str),
     Desc(bool),
@@ -55,7 +56,9 @@ pub(crate) fn act(win: WinId, a: Act) {
     match a {
         Act::Refresh => return search::run(id, 0, true),
         Act::SelectAll => return super::pane::select_all(id),
-        Act::Undo => return undo(win),
+        Act::Undo => return super::history::undo(win),
+        Act::Redo => return super::history::redo(win),
+        Act::History => return super::history::open(win),
         Act::View(size) => {
             let cur = state::pane_untracked(id).map_or(96, |p| p.size);
             return search::reshape(id, size > 0, if size > 0 { size } else { cur });
@@ -265,77 +268,10 @@ pub(crate) fn clip_read() -> Option<String> {
     }
 }
 
-// ---- undo (`Undo`, `did`, `undo`, `note_paste`, `new_folder`) ----------------------------------------------
+// ---- undo (`note_paste`, `new_folder`; the history itself is `history.rs`) -------------------------------------
 
-/// A file operation done here, as Ctrl+Z reverses it. No redo (Ctrl+Y); drag-and-drop moves aren't recorded.
-#[allow(dead_code)]
-pub(crate) enum Undo {
-    /// (now, was)
-    Renamed(String, String),
-    /// Where they were.
-    Recycled(Vec<String>),
-    /// A new folder: back to the Recycle Bin.
-    Made(Vec<String>),
-    /// A paste's copies (copy, original): back to the Recycle Bin.
-    Copied(Vec<(String, String)>),
-    /// A paste's moves: (now, was).
-    Moved(Vec<(String, String)>),
-}
-
-thread_local!(static UNDO: RefCell<Vec<Undo>> = const { RefCell::new(Vec::new()) });
-
-/// Note `u` for Ctrl+Z (the newest 100 kept).
-pub(crate) fn did(u: Undo) {
-    UNDO.with(|s| {
-        let mut s = s.borrow_mut();
-        s.push(u);
-        if s.len() > 100 {
-            s.remove(0);
-        }
-    });
-}
-
-/// Ctrl+Z: the newest operation reversed, as far as the files still allow (nothing put back over a newer file).
-fn undo(win: WinId) {
-    let Some(u) = UNDO.with(|s| s.borrow_mut().pop()) else {
-        return flash(win, t("status.nothing_undo").into());
-    };
-    let release: Vec<String> = match &u {
-        Undo::Renamed(now, _) => vec![now.clone()],
-        Undo::Made(p) => p.clone(),
-        Undo::Copied(p) | Undo::Moved(p) => p.iter().map(|p| p.0.clone()).collect(),
-        Undo::Recycled(_) => Vec::new(),
-    };
-    super::preview::release(&release);
-    spawn(async move {
-        let ok = blocking(move || {
-            let gone = |p: &String| !fileops::exact(p).exists();
-            match u {
-                Undo::Renamed(now, was) => !gone(&now) && (gone(&was) || now.to_lowercase() == was.to_lowercase()) && std::fs::rename(fileops::exact(&now), fileops::exact(&was)).is_ok(),
-                Undo::Recycled(paths) => fileops::restore(&paths) > 0,
-                Undo::Made(paths) => {
-                    let there: Vec<String> = paths.into_iter().filter(|p| !gone(p)).collect();
-                    !there.is_empty() && fileops::delete_many(&there, true).is_ok()
-                }
-                Undo::Copied(pairs) => {
-                    // only what is still that copy: a cancelled paste leaves the name free for some other file (a
-                    // file's copy keeps its size and date; a folder's gets a new date, so only that it's a folder)
-                    let stamp = |p: &str| std::fs::metadata(p).ok().map(|m| if m.is_dir() { (0, None) } else { (m.len() + 1, m.modified().ok()) });
-                    let there: Vec<String> = pairs.into_iter().filter(|(c, o)| stamp(c).is_some() && stamp(c) == stamp(o)).map(|p| p.0).collect();
-                    !there.is_empty() && fileops::delete_many(&there, true).is_ok()
-                }
-                Undo::Moved(pairs) => {
-                    let back: Vec<(String, String)> = pairs.into_iter().filter(|(now, was)| !gone(now) && gone(was)).collect();
-                    !back.is_empty() && fileops::move_many(&back).is_ok()
-                }
-            }
-        })
-        .await
-        .unwrap_or(false);
-        flash(win, t(if ok { "status.undone" } else { "status.nothing_undo" }).into());
-        search::relist_soon();
-    });
-}
+/// The file operations noted for Ctrl+Z, Ctrl+Y and Edit > History: `history.rs`.
+pub(crate) use super::history::{did, Undo};
 
 /// Ctrl+V into `dir`: what the paste will make, noted for Ctrl+Z (checked again then, as the paste runs on its
 /// own and may be cancelled). Names already there are left out: the shell asks about those, or makes "- Copy"s.

@@ -1096,7 +1096,7 @@ pub(crate) fn pane(id: PaneId) -> impl IntoElement {
         gen(id);
         untracked(|| want_soon(id));
     });
-    view().flex_1().flex_col().child(dynamic(move || (!is_grid.get()).then(|| header(id)))).child(list(id, is_grid))
+    view().flex_1().flex_col().relative().child(dynamic(move || (!is_grid.get()).then(|| header(id)))).child(list(id, is_grid)).child(super::history::pill_view(id))
 }
 
 fn header(id: PaneId) -> impl IntoElement {

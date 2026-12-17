@@ -290,6 +290,8 @@ pub(crate) fn on_key(win: WinId, e: &KeyEvent) -> bool {
             // 6 Details: the list)
             "KeyD" if !in_search && !shift => act(win, Act::Del),
             "KeyZ" if !in_search => act(win, Act::Undo),
+            "KeyY" => act(win, Act::Redo), // (an edit box has no redo)
+            "KeyH" => act(win, Act::History),
             "Digit1" | "Digit2" | "Digit3" | "Digit4" | "Digit5" | "Digit6" if shift => {
                 let n = code.as_bytes()[5] - b'1';
                 act(win, Act::View(VIEWS[(n as usize).min(4)].1));
@@ -351,6 +353,8 @@ const KEYS: &[&str] = &[
     "home", "end", "shift+home", "shift+end", "left", "right", "shift+left", "shift+right", "backspace", "ctrl+backspace", "delete", "shift+delete",
     "ctrl+home", "ctrl+end", "ctrl+shift+home", "ctrl+shift+end", "ctrl+left", "ctrl+right",
     "ctrl+a", "ctrl+c", "ctrl+x", "ctrl+shift+x", "ctrl+v", "ctrl+shift+v", "ctrl+z", "ctrl+shift+z", "ctrl+d", "ctrl+shift+c",
+    // the window's, also from the search box: Redo, History
+    "ctrl+y", "ctrl+h",
     // the window's (Ctrl+Shift+= is the keypad's Ctrl++)
     "f2", "f3", "f5", "ctrl+f5", "f10", "ctrl+f", "ctrl+l", "ctrl+shift+f", "ctrl+shift+l", "ctrl+shift+n",
     "ctrl+=", "ctrl+shift+=", "ctrl+minus", "ctrl+shift+minus",

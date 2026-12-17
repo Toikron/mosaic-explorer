@@ -189,6 +189,13 @@ fn start() {
     });
 }
 
+/// The History rows again: something was done or undone.
+pub(crate) fn history_changed() {
+    if STARTED.with(|s| s.get()) {
+        rebuild();
+    }
+}
+
 /// The recent rows again, if the lists changed (something was opened).
 pub(crate) fn sync() {
     let (open, gen) = data().with_untracked(|d| ((d.prefs.recent_files && d.prefs.open_files) || (d.prefs.recent_dirs && d.prefs.open_dirs), d.gen));
@@ -404,6 +411,12 @@ fn browse_mode() -> u8 {
 /// A click in the places panel. Real folders are listed in the focused pane when Browse is on (like a folder in the
 /// results); everything else, and every folder with Browse off, opens in Explorer.
 pub(crate) fn go_place(win: WinId, target: &str, mosaic: bool) {
+    if target == "history:" {
+        return super::history::open(win);
+    }
+    if let Some(p) = target.strip_prefix("hist:") {
+        return super::history::show_item(win, p);
+    }
     if let Some(spec) = target.strip_prefix("term:") {
         let dir = term_dir(win);
         return crate::shell::terminal(spec.starts_with("ps"), spec.ends_with("admin"), &dir);
@@ -749,7 +762,7 @@ fn row(win: WinId, i: usize, items: Memo<Vec<Item>>, prefs: Memo<Prefs>, rows: M
     let drive = move || is_drive && prefs.with(|p| p.bars);
     let isz = move || if drive() { 32.0 } else { 16.0 };
     let ix = move || match kind {
-        Kind::Child | Kind::Mark => 36.0,
+        Kind::Child | Kind::Mark | Kind::Hist(_) => 36.0,
         _ if drive() => 14.0,
         _ => 24.0,
     };
@@ -926,7 +939,14 @@ fn menu(win: WinId, view_s: Signal<View>, i: Option<usize>, x: f32, y: f32) {
     let (it, p, qa) = data().with_untracked(|d| (i.and_then(|i| d.items.get(i).cloned()), d.prefs.clone(), d.kids.get("qa:").cloned().unwrap_or_default()));
     let cur_dir = state::focus_untracked(win).and_then(state::pane_untracked).and_then(|p| search::listed_dir(&p.args.q));
     let mut v: Vec<M> = Vec::new();
-    if let Some(it) = &it {
+    if let Some(Item { kind: Kind::Hist(at), target, mosaic, .. }) = &it {
+        let (at, tg, mosaic) = (*at, target.clone(), *mosaic);
+        v.push(M::new(t("menu.open"), move || go_place(win, &tg, mosaic)).bold(true));
+        v.push(M::new(t("menu.undo"), move || super::history::undo_at(win, Some(at), |_| {})));
+        v.push(M::sep());
+        v.push(M::new(t("side.hide"), move || show(8)));
+        v.push(M::sep());
+    } else if let Some(it) = &it {
         let real = it.target.contains('\\'); // a drive, a folder, a file, a share
         let list = crate::support::list_of(&it.target);
         let dir = list.is_some() || (it.mosaic && std::path::Path::new(&it.target).is_dir());
@@ -971,6 +991,7 @@ fn menu(win: WinId, view_s: Signal<View>, i: Option<usize>, x: f32, y: f32) {
                 }))
             }
             Kind::Head(2) => v.push(M::new(t("side.hide"), move || show(7))),
+            Kind::Head(6) => v.push(M::new(t("side.hide"), move || show(8))),
             Kind::Child if !real || it.target.starts_with(r"\\") || it.target.len() <= 3 => {} // a place's drive or server
             Kind::Child => {
                 let tg = target.clone();
@@ -1002,7 +1023,7 @@ fn menu(win: WinId, view_s: Signal<View>, i: Option<usize>, x: f32, y: f32) {
         v.push(M::new(t("side.pin_current"), move || data::quick_access(vec![d.clone()], true)));
     }
     let mut q = p.clone();
-    let shows = [("side.bookmarks", 7), ("side.recent_files", 0), ("side.recent_folders", 1), ("side.folders", 2), ("side.places", 3), ("side.terminals", 4), ("side.drives", 5), ("side.usage", 6)];
+    let shows = [("side.bookmarks", 7), ("side.recent_files", 0), ("side.recent_folders", 1), ("side.folders", 2), ("side.places", 3), ("side.terminals", 4), ("side.drives", 5), ("side.usage", 6), ("menu.history", 8)];
     let sub = shows.iter().map(|&(k, n)| M::new(t(k), move || show(n)).checked(*q.flag(n))).collect();
     v.push(M::sub(t("side.show"), sub));
     let sub = [5usize, 10, 20]
