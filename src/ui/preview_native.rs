@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use nsh_platform_windows::{ComponentContext, Components, NativeComponent};
 use windows::core::{Interface, BSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND as WinHwnd, RECT as WinRect};
+use windows::Win32::Foundation::{COLORREF, HWND as WinHwnd, RECT as WinRect};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION};
 use windows::Win32::Media::MediaFoundation::{
@@ -281,7 +281,7 @@ pub(crate) fn trim_video() {
 unsafe fn new_dxgi() -> Option<Shared> {
     let mut dev = None;
     let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None).ok()?;
+    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None).ok()?;
     let dev = dev?;
     // the engines' threads share it
     if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
@@ -320,7 +320,7 @@ pub(crate) fn open_handler(win: WinId, path: &str, ext: &str, bg: u32, text: u32
         let (dot, iid) = (wz(&format!(".{ext}")), wz("{8895b1c6-b41f-4c1c-a562-0d564250836f}"));
         let mut buf = [0u16; 64];
         let mut n = buf.len() as u32;
-        if AssocQueryStringW(ASSOCF(0), ASSOCSTR_SHELLEXTENSION, PCWSTR(dot.as_ptr()), PCWSTR(iid.as_ptr()), PWSTR(buf.as_mut_ptr()), &mut n).is_err() {
+        if AssocQueryStringW(ASSOCF(0), ASSOCSTR_SHELLEXTENSION, PCWSTR(dot.as_ptr()), PCWSTR(iid.as_ptr()), Some(PWSTR(buf.as_mut_ptr())), &mut n).is_err() {
             return false;
         }
         let Ok(clsid) = CLSIDFromString(PCWSTR(buf.as_ptr())) else { return false };
@@ -332,7 +332,7 @@ pub(crate) fn open_handler(win: WinId, path: &str, ext: &str, bg: u32, text: u32
             || h.cast::<IInitializeWithFile>().is_ok_and(|i| i.Initialize(file, 0).is_ok())
             || h.cast::<IInitializeWithStream>().is_ok_and(|i| {
                 // STGM_READ | STGM_SHARE_DENY_NONE: the file stays usable while it is previewed
-                SHCreateStreamOnFileEx(file, 0x40, 0, BOOL(0), None::<&IStream>).and_then(|s| i.Initialize(&s, 0)).is_ok()
+                SHCreateStreamOnFileEx(file, 0x40, 0, false, None::<&IStream>).and_then(|s| i.Initialize(&s, 0)).is_ok()
             });
         if !init {
             return false;
@@ -379,9 +379,9 @@ pub(crate) fn play(win: WinId, path: &str, audio: bool, vol: f32, muted: bool) -
             let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine = factory.CreateInstance(0, &at)?;
             engine.SetSource(&BSTR::from(path))?;
-            let _ = engine.SetLoop(BOOL(!audio as i32)); // a video repeats, audio just ends
+            let _ = engine.SetLoop(!audio); // a video repeats, audio just ends
             let _ = engine.SetVolume(vol as f64);
-            let _ = engine.SetMuted(BOOL(muted as i32));
+            let _ = engine.SetMuted(muted);
             engine.Play()?;
             Ok(engine)
         };
@@ -459,6 +459,6 @@ pub(crate) fn volume(win: WinId, vol: f32, muted: bool) {
     // SAFETY: calls on this thread's engine.
     unsafe {
         let _ = p.SetVolume(vol as f64);
-        let _ = p.SetMuted(BOOL(muted as i32));
+        let _ = p.SetMuted(muted);
     }
 }

@@ -4,7 +4,6 @@
 //! one framed request/response per [`PipeConnection`].
 
 use std::io::{self, Read, Write};
-use std::iter::once;
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,9 +37,7 @@ const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(once(0)).collect()
-}
+use crate::wz as wide;
 
 fn last_error() -> io::Error {
     io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
@@ -111,6 +108,47 @@ impl PipeConnection {
     /// server joins its watchdog before the connection drops.
     pub fn canceller(&self) -> PipeCanceller {
         PipeCanceller(self.handle)
+    }
+
+    /// The connected client's token (identification level, as the client opens the pipe with), for checking what
+    /// that user may see. Server side only, and only after a read: Windows won't impersonate a client that sent nothing.
+    pub fn client_token(&self) -> Option<ClientToken> {
+        use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+        use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+        // SAFETY: a connected pipe handle; the thread reverts to the service's own identity before returning.
+        unsafe {
+            if ImpersonateNamedPipeClient(self.handle) == 0 {
+                return None;
+            }
+            let mut tok: HANDLE = ptr::null_mut();
+            let ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut tok);
+            RevertToSelf();
+            (ok != 0).then_some(ClientToken(tok))
+        }
+    }
+}
+
+impl PipeConnection {
+    /// Is this pipe served by a service? Any user can create a pipe by the service's name while the service is down
+    /// (an update, a restart); the client checks before trusting what comes back. Session 0 holds only services,
+    /// which only an administrator can install; a user's own processes never run there. Read from the pipe itself:
+    /// a standard user may not open a service's process or token to ask it (access denied, measured).
+    pub fn server_is_service(&self) -> bool {
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerSessionId;
+        let mut session = u32::MAX;
+        // SAFETY: a connected pipe handle and a valid out-pointer.
+        unsafe { GetNamedPipeServerSessionId(self.handle, &mut session) != 0 && session == 0 }
+    }
+}
+
+/// A pipe client's token, closed on drop.
+pub struct ClientToken(pub HANDLE);
+
+impl Drop for ClientToken {
+    fn drop(&mut self) {
+        // SAFETY: opened by `client_token`, closed once.
+        unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -292,6 +330,21 @@ mod tests {
             matches!(resp, Response::Pong { protocol_version } if protocol_version == PROTOCOL_VERSION)
         );
 
+        server.join().expect("server thread");
+    }
+
+    /// A pipe this (non-SYSTEM) test process serves is what a squatter's would look like: the client must refuse it.
+    #[test]
+    fn a_pipe_served_by_a_user_process_is_not_the_service() {
+        let name = format!(r"\\.\pipe\att-test-owner-{}", std::process::id());
+        let server_name = name.clone();
+        let server = thread::spawn(move || {
+            let mut server = PipeServer::new(&server_name).expect("create server");
+            let _conn = server.accept().expect("accept");
+            thread::sleep(Duration::from_millis(200));
+        });
+        let client = connect(&name, Duration::from_secs(2)).expect("connect");
+        assert!(!client.server_is_service());
         server.join().expect("server thread");
     }
 }

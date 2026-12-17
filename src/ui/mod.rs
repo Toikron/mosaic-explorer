@@ -31,6 +31,7 @@ mod search;
 mod session;
 mod side;
 mod side_data;
+pub(crate) use side_data::quick_access_paths;
 mod state;
 mod tabs;
 mod tabs_drag;

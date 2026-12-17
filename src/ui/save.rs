@@ -95,7 +95,7 @@ fn downloads() -> Option<String> {
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Downloads, KF_FLAG_DEFAULT};
     // SAFETY: the returned string is read, then freed with CoTaskMemFree as the API asks.
     unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, windows::Win32::Foundation::HANDLE::default()).ok()?;
+        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
         let s = p.to_string().ok();
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
         s

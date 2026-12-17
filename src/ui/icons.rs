@@ -330,7 +330,7 @@ fn known() -> &'static Known {
     static K: LazyLock<Known> = LazyLock::new(|| {
         use windows::Win32::UI::Shell::*;
         let get = |id: &windows::core::GUID| unsafe {
-            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, windows::Win32::Foundation::HANDLE::default()).ok()?;
+            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
             let s = p.to_string().ok();
             windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
             s

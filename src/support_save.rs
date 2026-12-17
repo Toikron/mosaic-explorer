@@ -510,7 +510,7 @@ pub(crate) fn user_dirs() -> Vec<String> {
     [&FOLDERID_Downloads, &FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos, &FOLDERID_Profile]
         .into_iter()
         .filter_map(|id| unsafe {
-            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, windows::Win32::Foundation::HANDLE::default()).ok()?;
+            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
             let path = p.to_string().ok();
             CoTaskMemFree(Some(p.0 as _));
             path
