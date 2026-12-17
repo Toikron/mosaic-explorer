@@ -1311,7 +1311,7 @@ fn card_rows(w: &Win, panes: &HashMap<PaneId, Pane>, prefs: &Prefs, p: &Panel) -
             }
             let flags: Vec<&str> = [(tb.o.pinned, "tab.pin"), (tb.o.locked, "tab.lock"), (tb.o.muted, "tab.mute"), (tb.o.live, "tab.live"), (tb.o.scope.is_some(), "tab.scope"), (tb.o.asleep.is_some(), "tab.sleep")].iter().filter(|f| f.0).map(|f| t(f.1)).collect();
             if !flags.is_empty() {
-                v.push(CardRow::Text(flags.join(" · ")));
+                v.push(CardRow::Text(flags.join(" - ")));
             }
             v
         }

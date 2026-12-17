@@ -129,9 +129,9 @@ fn verb(k: Kind) -> &'static str {
     }
 }
 
-/// "Save as — Firefox", "Open — Firefox", "Select folder — Firefox".
+/// "Save as - Firefox", "Open - Firefox", "Select folder - Firefox".
 pub(crate) fn title() -> Option<String> {
-    pick().map(|p| format!("{} — {}", if p.kind == Kind::Save { t("save.title") } else { verb(p.kind) }, p.app))
+    pick().map(|p| format!("{} - {}", if p.kind == Kind::Save { t("save.title") } else { verb(p.kind) }, p.app))
 }
 
 /// Where the window opens (points: x, y, width, height): where it was last left ("save_place"), else centred at

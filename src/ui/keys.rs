@@ -40,14 +40,14 @@ thread_local! {
 
 /// The search box's selection or caret moved (`chrome.rs`).
 pub(crate) fn search_sel(win: WinId, start: u32, end: u32) {
-    let q = state::focus_untracked(win).and_then(state::pane_untracked).map(|p| p.args.q).unwrap_or_default();
+    let q = super::address::box_text(win);
     SEARCH_SEL.with(|s| s.borrow_mut().insert(win, (start.min(end), start.max(end), q)));
 }
 
 /// The search box's text and its selection (UTF-16 units, ordered): a selection reported for another text is
 /// gone (a text set from outside puts the caret at its end).
 fn text_sel(win: WinId) -> (String, Vec<u16>, usize, usize) {
-    let q = state::focus_untracked(win).and_then(state::pane_untracked).map(|p| p.args.q).unwrap_or_default();
+    let q = super::address::box_text(win); // the words after the folder's parts, or the address as text
     let u: Vec<u16> = q.encode_utf16().collect();
     let n = u.len();
     let (a, b) = SEARCH_SEL.with(|s| s.borrow().get(&win).filter(|x| x.2 == q).map_or((n, n), |x| (x.0 as usize, x.1 as usize)));
@@ -128,8 +128,8 @@ pub(crate) fn focus_search(win: WinId) {
     }
 }
 
-/// Ctrl+F / Ctrl+L / F3: to the search box, its text selected (`EM_SETSEL` 0, -1).
-fn find(win: WinId) {
+/// Ctrl+F / F3: to the search box, its words selected (`EM_SETSEL` 0, -1).
+pub(crate) fn find(win: WinId) {
     if let Some(r) = SEARCH.with(|s| s.borrow().get(&win).copied()) {
         r.focus();
         r.set_selection(0, u32::MAX);
@@ -255,6 +255,8 @@ pub(crate) fn on_key(win: WinId, e: &KeyEvent) -> bool {
         "ArrowDown" | "ArrowUp" | "PageDown" | "PageUp" => super::pane::key(p, e),
         "Home" | "End" if !in_search => super::pane::key(p, e),
         "ArrowLeft" | "ArrowRight" if grid && !in_search => super::pane::key(p, e),
+        // the address shown as text: Enter goes there, Esc puts the parts back (`cook_box`)
+        "Enter" | "Escape" if in_search && !ctrl && super::address::cook(win, k == "Enter") => {}
         "Enter" => {
             if ctrl {
                 // Ctrl+Enter: where it is, as in Everything
@@ -269,6 +271,8 @@ pub(crate) fn on_key(win: WinId, e: &KeyEvent) -> bool {
         "F2" if !in_search && sel > 0 && !ctrl => act(win, Act::Rename),
         "F5" => act(win, Act::Refresh),
         "F3" => find(win),
+        // the whole address as text (Explorer's F4 / Ctrl+L)
+        "F4" if !shift => super::address::raw_box(win),
         "Backspace" if in_search && ctrl => delete_word(win),
         "Backspace" if !in_search => {
             super::search::go_up(p); // as in Explorer
@@ -279,7 +283,13 @@ pub(crate) fn on_key(win: WinId, e: &KeyEvent) -> bool {
         _ if !ctrl => return false,
         // Ctrl + key
         _ => match code {
-            "KeyF" | "KeyL" => find(win),
+            "KeyF" => find(win),
+            "KeyL" => super::address::raw_box(win),
+            // in the search box: its words, or with a folder listed the path too, as text
+            "KeyA" if in_search && !shift => match super::address::has_parts(win) {
+                true => super::address::raw_box(win),
+                false => find(win),
+            },
             "KeyV" if !in_search => act(win, Act::Paste),
             "KeyN" if shift => act(win, Act::NewFolder),
             "KeyC" if shift && sel > 0 && !in_search => act(win, Act::Path),
@@ -340,7 +350,7 @@ fn select_focus(p: state::PaneId) {
 const EDIT_OWNED: &[&str] = &[
     "home", "end", "shift+home", "shift+end", "left", "right", "shift+left", "shift+right", "backspace", "delete", "shift+delete",
     "ctrl+home", "ctrl+end", "ctrl+shift+home", "ctrl+shift+end", "ctrl+left", "ctrl+right", "ctrl+shift+left", "ctrl+shift+right",
-    "ctrl+a", "ctrl+v", "ctrl+shift+v", "ctrl+z", "ctrl+shift+z", "ctrl+d",
+    "ctrl+v", "ctrl+shift+v", "ctrl+z", "ctrl+shift+z", "ctrl+d",
 ];
 
 /// The window's keys. A text box (a rename field, a tab's name) keeps those it edits with; the search box keeps
@@ -356,7 +366,7 @@ const KEYS: &[&str] = &[
     // the window's, also from the search box: Redo, History
     "ctrl+y", "ctrl+h",
     // the window's (Ctrl+Shift+= is the keypad's Ctrl++)
-    "f2", "f3", "f5", "ctrl+f5", "f10", "ctrl+f", "ctrl+l", "ctrl+shift+f", "ctrl+shift+l", "ctrl+shift+n",
+    "f2", "f3", "f4", "f5", "ctrl+f5", "f10", "ctrl+f", "ctrl+l", "ctrl+shift+f", "ctrl+shift+l", "ctrl+shift+n",
     "ctrl+=", "ctrl+shift+=", "ctrl+minus", "ctrl+shift+minus",
     "ctrl+shift+1", "ctrl+shift+2", "ctrl+shift+3", "ctrl+shift+4", "ctrl+shift+5", "ctrl+shift+6",
     "alt+up", "alt+left", "alt+right", "alt+b", "alt+p", "alt+m", "alt+w", "alt+e", "alt+d", "alt+t", "alt+enter",

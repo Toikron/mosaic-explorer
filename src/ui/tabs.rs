@@ -1309,7 +1309,7 @@ pub(crate) fn title(win: WinId) -> String {
         if w.tabs.is_empty() {
             return "Mosaic".into();
         }
-        format!("{} — Mosaic", strip::tab_name(w, &s.panes, &s.prefs.tp, w.cur))
+        format!("{} - Mosaic", strip::tab_name(w, &s.panes, &s.prefs.tp, w.cur))
     })
 }
 

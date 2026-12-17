@@ -119,6 +119,8 @@ pub(crate) struct Opts {
     pub bar: Option<usize>,
     /// Runs once it closes, after the picked entry's action (Explorer's menu lets its helper go there).
     pub done: Option<Box<dyn FnOnce()>>,
+    /// The pointer moved over the window under it (window points): the address's parts switch menus so.
+    pub over: Option<Rc<dyn Fn(f32, f32)>>,
 }
 
 // ---- the open menu ------------------------------------------------------------------------------------------
@@ -152,6 +154,7 @@ struct Menu {
     /// The search box had the keyboard focus when it opened: it gets it back.
     restore: bool,
     done: Option<Box<dyn FnOnce()>>,
+    over: Option<Rc<dyn Fn(f32, f32)>>,
 }
 
 thread_local! {
@@ -297,7 +300,7 @@ pub(crate) fn show(win: WinId, at: At, items: Vec<Item>, o: Opts) {
     l.hover = if o.keys { l.items.iter().position(|i| i.checked).or_else(|| first_entry(&l.items)) } else { l.items.iter().position(|i| i.checked) };
     follow(&mut l, o.find);
     let find = o.find.then(|| (Field::default(), items));
-    MENU.with(|m| *m.borrow_mut() = Some(Menu { win, at, levels: vec![l], aim: None, aim_n: 0, find, bar: o.bar, restore, done: o.done }));
+    MENU.with(|m| *m.borrow_mut() = Some(Menu { win, at, levels: vec![l], aim: None, aim_n: 0, find, bar: o.bar, restore, done: o.done, over: o.over }));
     publish();
 }
 
@@ -677,6 +680,9 @@ fn backdrop(win: WinId) -> impl IntoElement {
         .on_context_menu(move |_: &ContextMenuEvent| close(None))
         .on_wheel(move |_: &WheelEvent| close(None))
         .on_mouse_move(move |e: &MouseEvent| {
+            if let Some(f) = MENU.with(|m| m.borrow().as_ref().and_then(|m| m.over.clone())) {
+                return f(e.page_position.x.0, e.page_position.y.0);
+            }
             let bar = MENU.with(|m| m.borrow().as_ref().and_then(|m| m.bar));
             if let (Some(b), Some(j)) = (bar, super::menubar::hit(win, e.page_position.x.0, e.page_position.y.0)) {
                 if j != b {
@@ -765,8 +771,8 @@ fn build_level(win: WinId, k: usize, parent: Option<(Rc<Vec<ElementRef>>, Elemen
     .into()
 }
 
-/// The search box of a searchable menu, with its placeholder, selection and caret (only the language list has
-/// one: hence `lang.search`).
+/// The search box of a searchable menu (the language list's, a long folder list's), with its placeholder,
+/// selection and caret.
 fn search_box() -> impl IntoElement {
     let typed = move || global::<Typed>().get();
     let at = move |i: usize| typed().0.get(..i).map_or(0.0, width);
@@ -803,7 +809,7 @@ fn search_box() -> impl IntoElement {
             .child(
                 label(move || {
                     let t = typed();
-                    SharedString::from(if t.0.is_empty() { crate::i18n::t("lang.search").to_string() } else { t.0 })
+                    SharedString::from(if t.0.is_empty() { crate::i18n::t("menubar.search").to_string() } else { t.0 })
                 })
                 .absolute()
                 .top(px(ty))

@@ -1191,7 +1191,7 @@ fn pv_target(win: WinId) -> Target {
             Some(r) => Target::File {
                 path: r.path.clone(),
                 name: r.name.clone(),
-                detail: if r.is_dir { format!("{} · {}", r.date, r.dir) } else { format!("{} · {} · {}", r.size_s, r.date, r.dir) },
+                detail: if r.is_dir { format!("{} - {}", r.date, r.dir) } else { format!("{} - {} - {}", r.size_s, r.date, r.dir) },
             },
         },
         _ => Target::Note("Select one file to preview"),

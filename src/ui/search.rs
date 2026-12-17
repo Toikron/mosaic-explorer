@@ -581,7 +581,23 @@ pub(crate) fn can_go(id: PaneId, back: bool) -> bool {
 
 /// Back / forward through the places visited. A search typed since the last move is kept as a place too.
 pub(crate) fn go_hist(id: PaneId, back: bool) {
-    if !state::pane_untracked(id).is_some_and(|p| can_go_in(&p, back)) {
+    go_hist_by(id, back, 1);
+}
+
+/// The places Back (or Forward) goes to from pane `id`, nearest first: what its right-click lists (`hist_steps`).
+pub(crate) fn hist_steps(id: PaneId, back: bool) -> Vec<String> {
+    let Some(p) = state::pane_untracked(id) else { return Vec::new() };
+    let (v, i) = &p.hist;
+    match back {
+        true if v.get(*i).is_some_and(|q| *q != p.args.q) => v[..=*i].iter().rev().cloned().collect(),
+        true => v[..*i].iter().rev().cloned().collect(),
+        false => v.get(*i + 1..).unwrap_or_default().to_vec(),
+    }
+}
+
+/// `steps` places back (or forward) at once (`go_hist_by`).
+pub(crate) fn go_hist_by(id: PaneId, back: bool, steps: usize) {
+    if steps == 0 || steps > hist_steps(id, back).len() {
         return;
     }
     state::update_pane(id, |p| {
@@ -592,7 +608,7 @@ pub(crate) fn go_hist(id: PaneId, back: bool) {
             v.push(cur);
             *i += 1;
         }
-        *i = if back { *i - 1 } else { *i + 1 };
+        *i = if back { *i - steps } else { *i + steps };
         p.args.q = v[*i].clone();
     });
     run(id, 0, false);

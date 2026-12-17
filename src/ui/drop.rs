@@ -36,6 +36,7 @@ enum Spot {
     Item(PaneId, String),
     Run(String), // a program or script in a pane: run with the files
     Mark,        // the sidebar's Bookmarks: bookmarked, never moved into one
+    Crumb(usize, String), // a part of the address's path: into that folder
 }
 
 /// Under the dragged image: its icon (DROPIMAGE_MOVE…), a message with %1, and the name for %1.
@@ -133,6 +134,7 @@ fn handle(m: Msg) {
         Msg::Enter(win, files) => {
             if let Some(o) = OVER.with(|o| o.borrow_mut().take()) {
                 super::side::dropping(o.win, false);
+                super::address::drop_hot(o.win, None);
             }
             OVER.with(|o| *o.borrow_mut() = Some(Over { win, files, spot: None, since: Instant::now(), sprung: false }));
         }
@@ -143,6 +145,7 @@ fn handle(m: Msg) {
         Msg::Leave => {
             if let Some(o) = OVER.with(|o| o.borrow_mut().take()) {
                 super::side::dropping(o.win, false);
+                super::address::drop_hot(o.win, None);
             }
         }
         Msg::Drop(a) => {
@@ -150,6 +153,7 @@ fn handle(m: Msg) {
             answer(a.seq, e, say);
             let Some(o) = OVER.with(|o| o.borrow_mut().take()) else { return };
             super::side::dropping(o.win, false);
+            super::address::drop_hot(o.win, None);
             if let (Some(spot), true) = (o.spot, e != DROPEFFECT_NONE) {
                 // done once the drag is over (the source waits for the drop's answer): the shell's progress, its
                 // questions
@@ -222,6 +226,9 @@ fn pane_dir(id: PaneId) -> Option<String> {
 
 /// Where a drag at (x, y) in window `win` (window points) points (`spot_at`).
 fn spot_at(win: WinId, x: f32, y: f32, files: &[String]) -> Option<Spot> {
+    if let Some((k, d)) = super::address::drop_at(win, x, y) {
+        return Some(Spot::Crumb(k, d));
+    }
     let lay = tabs::lay_memo(win).get_untracked();
     if lay.side.w > 0.0 && lay.side.contains(x, y) && super::side::over_marks(win, x - lay.side.x, y - lay.side.y) {
         return Some(Spot::Mark);
@@ -251,7 +258,7 @@ fn spot_at(win: WinId, x: f32, y: f32, files: &[String]) -> Option<Spot> {
 fn spot_dir(win: WinId, s: &Spot) -> Option<String> {
     match s {
         Spot::Tab(k) => state::store().with_untracked(|st| st.wins.iter().find(|w| w.id == win).map(|w| super::tabs_strip::focus_q(w, &st.panes, *k))).and_then(|q| search::listed_dir(&q)),
-        Spot::Pane(_, d) | Spot::Item(_, d) => Some(d.clone()),
+        Spot::Pane(_, d) | Spot::Item(_, d) | Spot::Crumb(_, d) => Some(d.clone()),
         _ => None,
     }
 }
@@ -263,11 +270,13 @@ fn drag_over(a: &Ask) -> (u32, Option<Say>) {
     let win = a.win;
     if o.win != win {
         super::side::dropping(o.win, false);
+        super::address::drop_hot(o.win, None);
         (o.win, o.spot) = (win, None);
     }
     let spot = spot_at(win, a.x, a.y, &o.files);
     if spot != o.spot {
         super::side::dropping(win, spot == Some(Spot::Mark));
+        super::address::drop_hot(win, if let Some(Spot::Crumb(k, _)) = &spot { Some(*k) } else { None });
         (o.spot, o.since, o.sprung) = (spot.clone(), Instant::now(), false);
     }
     // held over: a tab opens, a folder opens in its pane
@@ -323,6 +332,14 @@ fn drag_over(a: &Ask) -> (u32, Option<Say>) {
 async fn dropped(win: WinId, files: Vec<String>, spot: Spot, effect: u32) {
     use crate::infrastructure::fileops;
     let dirs: Vec<String> = files.iter().filter(|f| is_dir_path(f)).cloned().collect();
+    // dropped on from another window: this one in front, so the next key (Ctrl+Z) is Mosaic's, not the source's
+    let hwnd = HWNDS.lock().unwrap_or_else(|e| e.into_inner()).get(&win).copied();
+    if !matches!(spot, Spot::Run(_)) {
+        if let Some(h) = hwnd {
+            // SAFETY: a window of this process, on its UI thread
+            let _ = run_on_main_thread(move || unsafe { crate::support::save::front(h as windows_sys::Win32::Foundation::HWND) }).await;
+        }
+    }
     match spot {
         Spot::Mark => super::side::bookmark(&files),
         Spot::Run(f) => crate::shell::run(&f, &files),
