@@ -32,6 +32,7 @@ pub(crate) enum Act {
     Dupes, // the duplicate files in a folder
     // on the folder on screen (`here`), or the view: no selection needed
     Paste,
+    PasteLink, // shortcuts to the clipboard's files
     NewFolder,
     HereProps,
     HereDupes,
@@ -43,6 +44,7 @@ pub(crate) enum Act {
     View(i32), // grid tile size, 0: the list
     Sort(&'static str),
     Desc(bool),
+    Group(&'static str), // by a column (sorted by it too); "": none
 }
 
 fn plural(n: usize) -> String {
@@ -69,6 +71,31 @@ pub(crate) fn act(win: WinId, a: Act) {
                 _ => p.args.dir = if matches!(a, Act::Desc(true)) { "desc" } else { "asc" }.into(),
             });
             return search::resort(id);
+        }
+        Act::Group(k) => {
+            state::update_prefs(|p| p.grouped = !k.is_empty());
+            if !k.is_empty() {
+                state::update_pane(id, |p| p.args.sort = k.into());
+            }
+            super::save();
+            return search::resort(id);
+        }
+        Act::PasteLink => {
+            let Some(dir) = untracked(|| search::here(id)) else {
+                flash(win, t("status.no_folder").into());
+                return;
+            };
+            // the shortcuts made on the UI thread, as a drop's are (COM there)
+            spawn(async move {
+                let made = run_on_main_thread(move || crate::support::make_links(&crate::shell::clipboard_get().map(|c| c.0).unwrap_or_default(), &dir)).await.unwrap_or_default();
+                let n = made.len();
+                if n > 0 {
+                    did(Undo::Made(made));
+                }
+                search::relist_soon();
+                flash(win, t("status.copied").replace("{n}", &plural(n)));
+            });
+            return;
         }
         Act::HereDupes => {
             match untracked(|| search::here(id)) {
@@ -128,7 +155,9 @@ pub(crate) fn act(win: WinId, a: Act) {
         Act::Props => return crate::shell::properties(paths[0].clone()),
         Act::Copy | Act::Cut => {
             let cut = matches!(a, Act::Cut);
-            match crate::shell::clipboard_files(&paths, cut) {
+            let r = crate::shell::clipboard_files(&paths, cut);
+            super::pane::cut_poll(); // what's cut drawn faded at once
+            match r {
                 Ok(()) if cut => t("status.cut").replace("{n}", &plural(paths.len())),
                 Ok(()) => t("status.copied").replace("{n}", &plural(paths.len())),
                 Err(e) => t("status.failed").replace("{e}", &e),
@@ -346,7 +375,7 @@ pub(crate) fn flash(win: WinId, s: String) {
 }
 
 /// `n` with the locale's thousands separator (`num`).
-fn num(n: usize) -> String {
+pub(crate) fn num(n: usize) -> String {
     let sep = String::from_utf16_lossy(&unsafe { crate::support::thousands() });
     let s = n.to_string();
     let mut out = String::new();
@@ -367,7 +396,8 @@ pub(crate) fn status_text(win: WinId) -> String {
         return m;
     }
     let Some(id) = state::focus_of(win) else { return String::new() };
-    let (matches, error) = state::results().with(|r| r.0.get(&id).map(|r| (r.matches, r.error.clone())).unwrap_or_default());
+    // Group by's headings aren't items
+    let (matches, error) = state::results().with(|r| r.0.get(&id).map(|r| (r.matches - r.groups, r.error.clone())).unwrap_or_default());
     let ix = search::index();
     let items = |n: usize| crate::i18n::t_count("item", n as i64, &num(n));
     let mut s = items(matches);
@@ -399,9 +429,9 @@ pub(crate) fn status_text(win: WinId) -> String {
         s += &t("status.error").replace("{e}", e);
     }
     let sel = state::lists().with(|l| l.0.get(&id).map(|l| (l.sel.clone(), l.count())).unwrap_or_default());
-    let n = sel.1;
+    let n = sel.1 - untracked(|| search::heads_in(id, &sel.0));
     if n == 1 {
-        if let Some(r) = untracked(|| search::row_at(id, sel.0[0].0)) {
+        if let Some(r) = untracked(|| sel.0.iter().flat_map(|&(a, b)| a..=b).find_map(|i| search::row_at(id, i).filter(|r| !r.head))) {
             if !r.size_s.is_empty() {
                 s += &t("status.size").replace("{size}", &r.size_s);
             }

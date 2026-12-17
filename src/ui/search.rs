@@ -36,10 +36,30 @@ pub(crate) struct Row {
     pub size_s: String,
     pub ty: String,
     pub date: String,
+    pub created: String,
+    pub accessed: String,
+    /// Explorer's letters: R H S A…
+    pub attrs: String,
     pub modified: i64,
     pub attributes: u32,
     pub hidden: bool,
     pub is_dir: bool,
+    /// A group's heading (Group by): `name` is its label and count, `path` a key no file has.
+    pub head: bool,
+}
+
+/// Group by in a pane's rows: where each group starts (the result's own index) and its name, and the row each
+/// one's heading is on.
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Groups {
+    starts: Vec<(usize, String)>,
+    heads: Vec<usize>,
+}
+impl Groups {
+    fn new(starts: Vec<(usize, String)>) -> Groups {
+        let heads = starts.iter().enumerate().map(|(k, g)| g.0 + k).collect();
+        Groups { starts, heads }
+    }
 }
 
 #[derive(Default)]
@@ -47,7 +67,9 @@ struct Pages {
     args: Option<SearchArgs>,
     pages: HashMap<usize, Vec<Row>>,
     order: VecDeque<usize>,
+    /// Rows: items and headings.
     matches: usize,
+    groups: Groups,
     /// Pages asked for on a thread (`row_shown`), not here yet.
     pending: std::collections::HashSet<usize>,
 }
@@ -145,12 +167,108 @@ pub(crate) fn run(id: PaneId, delay_ms: u64, keep: bool) {
         });
         let a = scoped(id, &p.args);
         let q = a.clone();
-        let Ok((r, st)) = blocking(move || (find(&q, 0, PG, &backend().handle()), backend().status())).await else { return };
+        let grouping = !p.grid && state::store().with_untracked(|s| s.prefs.grouped) && crate::support::GROUPS.contains(&p.args.sort.as_str());
+        let Ok((r, st, groups)) = blocking(move || {
+            let r = find(&q, 0, PG, &backend().handle());
+            let groups = if grouping { group_starts(&q, r.total) } else { Vec::new() };
+            (r, backend().status(), groups)
+        })
+        .await
+        else {
+            return;
+        };
         if seq_of(id) != seq {
             return; // superseded
         }
-        done(id, a, r, st);
+        done(id, a, r, st, Groups::new(groups));
     });
+}
+
+/// Group by: where each group starts in a result of `total` items, from every item's place in it (ponytail: 50,000
+/// items at most) (`done`'s `gstarts`).
+fn group_starts(a: &SearchArgs, total: usize) -> Vec<(usize, String)> {
+    if total > 50_000 {
+        return Vec::new();
+    }
+    let all = find(a, 0, total, &backend().handle()).hits;
+    let mut g: Vec<(usize, String)> = Vec::new();
+    for (i, h) in all.iter().enumerate() {
+        let l = crate::support::group_label(&a.sort, h);
+        if g.last().is_none_or(|x| x.1 != l) {
+            g.push((i, l));
+        }
+    }
+    g
+}
+
+/// Group by's heading row for a group of `n` items.
+fn head_row(label: &str, n: usize) -> Row {
+    Row {
+        path: format!("\0group:{label}"),
+        name: format!("{label} ({})", super::actions::num(n)),
+        dir: String::new(),
+        size: 0,
+        size_s: String::new(),
+        ty: String::new(),
+        date: String::new(),
+        created: String::new(),
+        accessed: String::new(),
+        attrs: String::new(),
+        modified: 0,
+        attributes: 0,
+        hidden: false,
+        is_dir: false,
+        head: true,
+    }
+}
+
+/// Page `k` of a search's rows: its items, with Group by's headings among them (`ensure`). Empty when the result
+/// changed under it.
+fn page_rows(a: &SearchArgs, g: &Groups, matches: usize, k: usize) -> Vec<Row> {
+    if g.starts.is_empty() {
+        return find(a, k * PG, PG, &backend().handle()).hits.into_iter().map(row).collect();
+    }
+    let (lo, hi) = (k * PG, ((k + 1) * PG).min(matches));
+    if lo >= hi {
+        return Vec::new();
+    }
+    let mut hits = match crate::support::back_range(&g.heads, lo, hi - 1) {
+        Some((a0, b0)) => find(a, a0, b0 + 1 - a0, &backend().handle()).hits.into_iter(),
+        None => Vec::new().into_iter(),
+    };
+    let total = matches - g.starts.len();
+    let mut rows = Vec::with_capacity(hi - lo);
+    for d in lo..hi {
+        match crate::support::back(&g.heads, d) {
+            Err(k) => rows.push(head_row(&g.starts[k].1, g.starts.get(k + 1).map_or(total, |x| x.0) - g.starts[k].0)),
+            Ok(_) => match hits.next() {
+                Some(h) => rows.push(row(h)),
+                None => break, // the result changed under it: the next one lists it again
+            },
+        }
+    }
+    rows
+}
+
+/// The row pane `id`'s result item `i` is on (Group by's headings before it counted).
+pub(crate) fn row_of(id: PaneId, i: usize) -> usize {
+    PAGES.with(|p| p.borrow().get(&id).map_or(i, |p| i + p.groups.starts.partition_point(|g| g.0 <= i)))
+}
+
+/// A heading row `d`'s items, as rows (a click on a heading selects its group).
+pub(crate) fn group_rows(id: PaneId, d: usize) -> Option<(usize, usize)> {
+    PAGES.with(|p| {
+        let p = p.borrow();
+        let p = p.get(&id)?;
+        let k = crate::support::back(&p.groups.heads, d).err()?;
+        let end = p.groups.heads.get(k + 1).map_or(p.matches, |&h| h);
+        (end > d + 1).then_some((d + 1, end - 1))
+    })
+}
+
+/// How many of the rows in `sel` are Group by's headings (not items).
+pub(crate) fn heads_in(id: PaneId, sel: &[(usize, usize)]) -> usize {
+    PAGES.with(|p| p.borrow().get(&id).map_or(0, |p| p.groups.heads.iter().filter(|&&h| super::pane::sel_has(sel, h)).count()))
 }
 
 /// A loaded row (no fetching: `get`).
@@ -177,7 +295,7 @@ fn relocate(id: PaneId, i: usize, path: &str) -> Option<usize> {
 
 /// A search answered (`done`): the rows replaced; a refresh keeps the selection on the same files, the view on
 /// the same rows, and what moved slides there while what's new is outlined.
-fn done(id: PaneId, a: SearchArgs, r: crate::application::SearchResult, st: IndexStatus) {
+fn done(id: PaneId, a: SearchArgs, r: crate::application::SearchResult, st: IndexStatus, groups: Groups) {
     let fresh = live(id, |l| {
         let f = std::mem::take(&mut l.fresh);
         if !f {
@@ -188,7 +306,8 @@ fn done(id: PaneId, a: SearchArgs, r: crate::application::SearchResult, st: Inde
     set_index(&st);
     let res = state::results().with_untracked(|x| x.0.get(&id).cloned().unwrap_or_default());
     // a live refresh of a folder nothing changed in: the very rows on screen, so they stay as they are
-    if !fresh && r.stamp.is_some() && r.stamp == res.version && r.total == res.matches && r.error.is_none() && res.shown.as_ref() == Some(&a) {
+    let matches = r.total + groups.starts.len();
+    if !fresh && r.stamp.is_some() && r.stamp == res.version && matches == res.matches && r.error.is_none() && res.shown.as_ref() == Some(&a) {
         state::update_result(id, |s| s.busy = None);
         return;
     }
@@ -224,18 +343,20 @@ fn done(id: PaneId, a: SearchArgs, r: crate::application::SearchResult, st: Inde
     };
     let had: std::collections::HashSet<usize> = PAGES.with(|p| p.borrow().get(&id).map(|p| p.pages.keys().copied().collect()).unwrap_or_default());
     let scanning = st.state == "indexing";
-    let rows: Vec<Row> = r.hits.into_iter().map(row).collect();
+    let ngroups = groups.starts.len();
+    let rows: Vec<Row> = if ngroups == 0 { r.hits.into_iter().map(row).collect() } else { page_rows(&a, &groups, matches, 0) };
     PAGES.with(|p| {
         let mut all = p.borrow_mut();
         let p = all.entry(id).or_default();
-        *p = Pages { args: Some(a.clone()), matches: r.total, ..Default::default() };
+        *p = Pages { args: Some(a.clone()), matches, groups, ..Default::default() };
         p.pages.insert(0, rows);
         p.order.push_back(0);
     });
     let error = r.error.clone().or((st.state == "error").then_some(st.message.clone()));
     state::update_result(id, |s| {
         s.shown = Some(a.clone());
-        s.matches = r.total;
+        s.matches = matches;
+        s.groups = ngroups;
         s.gen += 1;
         s.error = error;
         s.busy = None;
@@ -353,11 +474,15 @@ pub(crate) fn row(h: crate::application::index::Hit) -> Row {
         size_s: if h.is_dir && h.size < 0 { String::new() } else { crate::support::fmt_size(h.size.max(0)) },
         ty: type_cache(&ext, h.is_dir),
         date: String::from_utf16_lossy(&crate::support::fmt_date(h.modified)),
+        created: String::from_utf16_lossy(&crate::support::fmt_date(h.created)),
+        accessed: String::from_utf16_lossy(&crate::support::fmt_date(h.accessed)),
+        attrs: crate::support::attr_letters(h.attributes),
         modified: h.modified,
         attributes: h.attributes,
         hidden: h.attributes & 0x2 != 0,
         is_dir: h.is_dir,
         path: h.path,
+        head: false,
     }
 }
 
@@ -372,11 +497,11 @@ pub(crate) fn row_at(id: PaneId, i: usize) -> Option<Row> {
         let k = i / PG;
         if !p.pages.contains_key(&k) {
             let a = p.args.clone()?;
-            let r = find(&a, k * PG, PG, &backend().handle());
-            if r.hits.is_empty() {
+            let rows = page_rows(&a, &p.groups, p.matches, k);
+            if rows.is_empty() {
                 return None;
             }
-            p.pages.insert(k, r.hits.into_iter().map(row).collect());
+            p.pages.insert(k, rows);
             p.order.retain(|&o| o != k);
             p.order.push_back(k);
             while p.order.len() > KEEP {
@@ -405,19 +530,19 @@ pub(crate) fn row_shown(id: PaneId, i: usize) -> Option<Row> {
         if !p.pending.insert(k) {
             return Some(Ok(None));
         }
-        p.args.clone().map(Err)
+        p.args.clone().map(|a| Err((a, p.groups.clone(), p.matches)))
     });
     match ask {
         Some(Ok(r)) => r,
-        Some(Err(a)) => {
-            fetch_page(id, k, a);
+        Some(Err((a, g, m))) => {
+            fetch_page(id, k, a, g, m);
             None
         }
         None => None,
     }
 }
 
-fn fetch_page(id: PaneId, k: usize, a: SearchArgs) {
+fn fetch_page(id: PaneId, k: usize, a: SearchArgs, g: Groups, matches: usize) {
     Owner::detached().run(|| {
         spawn(async move {
             // a page scrolled past at once (a thumb dragged) is not asked for
@@ -429,7 +554,7 @@ fn fetch_page(id: PaneId, k: usize, a: SearchArgs) {
                 return;
             }
             let q = a.clone();
-            let Ok(r) = blocking(move || find(&q, k * PG, PG, &backend().handle())).await else {
+            let Ok(rows) = blocking(move || page_rows(&q, &g, matches, k)).await else {
                 PAGES.with(|all| all.borrow_mut().get_mut(&id).map(|p| p.pending.remove(&k)));
                 return;
             };
@@ -438,10 +563,10 @@ fn fetch_page(id: PaneId, k: usize, a: SearchArgs) {
                 let Some(p) = all.get_mut(&id) else { return false };
                 p.pending.remove(&k);
                 // a newer search since: its own pages
-                if p.args.as_ref() != Some(&a) || r.hits.is_empty() {
+                if p.args.as_ref() != Some(&a) || rows.is_empty() {
                     return false;
                 }
-                p.pages.insert(k, r.hits.into_iter().map(row).collect());
+                p.pages.insert(k, rows);
                 p.order.retain(|&o| o != k);
                 p.order.push_back(k);
                 while p.order.len() > KEEP {
@@ -463,13 +588,14 @@ pub(crate) fn sel_paths(id: PaneId) -> Vec<String> {
     let l = state::list_untracked(id);
     let count = super::pane::sel_count(&l.sel);
     if count <= 500 {
-        if let Some(v) = l.sel.iter().flat_map(|&(a, b)| a..=b).map(|i| row_at(id, i).map(|r| r.path)).collect::<Option<Vec<_>>>() {
-            return v;
+        if let Some(v) = l.sel.iter().flat_map(|&(a, b)| a..=b).map(|i| row_at(id, i).map(|r| (!r.head).then_some(r.path))).collect::<Option<Vec<_>>>() {
+            return v.into_iter().flatten().collect();
         }
     }
-    let Some(args) = PAGES.with(|p| p.borrow().get(&id).and_then(|p| p.args.clone())) else { return Vec::new() };
+    let Some((args, heads)) = PAGES.with(|p| p.borrow().get(&id).and_then(|p| Some((p.args.clone()?, p.groups.heads.clone())))) else { return Vec::new() };
     let mut out: Vec<String> = Vec::new();
     for &(a, b) in &l.sel {
+        let Some((a, b)) = (if heads.is_empty() { Some((a, b)) } else { crate::support::back_range(&heads, a, b) }) else { continue };
         let n = (b + 1 - a).min(20000usize.saturating_sub(out.len()));
         if n == 0 {
             break;
@@ -483,11 +609,11 @@ pub(crate) fn sel_paths(id: PaneId) -> Vec<String> {
 pub(crate) fn sel_loaded(id: PaneId) -> (usize, i64) {
     let l = state::list_untracked(id);
     PAGES.with(|p| {
-        let Some(p) = p.borrow().get(&id).map(|p| p.pages.iter().map(|(k, v)| (*k, v.iter().map(|r| r.size.max(0)).collect::<Vec<i64>>())).collect::<Vec<_>>()) else { return (0, 0) };
+        let Some(p) = p.borrow().get(&id).map(|p| p.pages.iter().map(|(k, v)| (*k, v.iter().map(|r| (r.size.max(0), r.head)).collect::<Vec<_>>())).collect::<Vec<_>>()) else { return (0, 0) };
         let (mut seen, mut bytes) = (0, 0);
         for (k, sizes) in p {
-            for (j, s) in sizes.into_iter().enumerate() {
-                if super::pane::sel_has(&l.sel, k * PG + j) {
+            for (j, (s, head)) in sizes.into_iter().enumerate() {
+                if !head && super::pane::sel_has(&l.sel, k * PG + j) {
                     seen += 1;
                     bytes += s;
                 }
@@ -688,6 +814,7 @@ pub(crate) fn start_poll() {
 }
 
 fn poll(st: &IndexStatus) {
+    super::pane::cut_poll(); // files cut in Explorer, or pasted: drawn faded or not
     // a busy service refuses a connection now and then (every pipe instance taken while it scans); only an
     // unreachable one for ten polls in a row (5 s) is worth offering to install
     thread_local!(static ERRS: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) });
@@ -848,8 +975,13 @@ fn remember(id: PaneId) {
 
 /// Switch pane `id`'s view or tile size (the list keeps its first item in view) (`shape`).
 pub(crate) fn shape(id: PaneId, grid: bool, size: i32) {
-    if state::pane_untracked(id).is_some_and(|p| p.grid != grid || p.size != size) {
+    let Some(p) = state::pane_untracked(id) else { return };
+    if p.grid != grid || p.size != size {
         state::update_pane(id, |p| (p.grid, p.size) = (grid, size));
+    }
+    // tiles don't group: Group by's headings come or go
+    if p.grid != grid && state::store().with_untracked(|s| s.prefs.grouped) {
+        run(id, 0, false);
     }
 }
 
@@ -883,7 +1015,7 @@ pub(crate) fn set_sort(id: PaneId, key: &str) {
             p.args.dir = if p.args.dir == "desc" { "asc" } else { "desc" }.into();
         } else {
             p.args.sort = key.into();
-            p.args.dir = if matches!(key, "size" | "mtime") { "desc" } else { "asc" }.into();
+            p.args.dir = if matches!(key, "size" | "mtime" | "created" | "accessed") { "desc" } else { "asc" }.into();
         }
     });
     resort(id);

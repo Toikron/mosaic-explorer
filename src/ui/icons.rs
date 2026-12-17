@@ -167,7 +167,7 @@ thread_local! {
     /// By type key (an extension, or `"\0dir"`), at a ratio: the type's small shell icon.
     static SYS: RefCell<HashMap<(String, u32), Option<ImageSrc>>> = RefCell::new(HashMap::new());
     static OWN: RefCell<Own> = RefCell::new(Own::default());
-    static JUMBO: RefCell<(HashMap<String, Vec<u8>>, HashMap<(String, i32), Option<ImageSrc>>)> = RefCell::new((HashMap::new(), HashMap::new()));
+    static JUMBO: RefCell<(HashMap<String, Vec<u8>>, HashMap<(String, i32), Option<(ImageSrc, u32, u32)>>)> = RefCell::new((HashMap::new(), HashMap::new()));
     static BADGE: RefCell<HashMap<(u8, i32), Option<ImageSrc>>> = RefCell::new(HashMap::new());
 }
 
@@ -280,8 +280,9 @@ pub(crate) fn forget() {
 
 // ---- jumbo icons and the shortcut arrow ---------------------------------------------------------------------
 
-/// The type's 256 px shell icon at `px` device pixels: a tile's picture until (or instead of) its thumbnail.
-pub(crate) fn jumbo(key: &str, px: i32) -> Option<ImageSrc> {
+/// The type's 256 px shell icon at `px` device pixels: a tile's picture until (or instead of) its thumbnail, with
+/// its size in device pixels (an icon with nothing that big, a 48 px .ahk's, comes at its own size).
+pub(crate) fn jumbo(key: &str, px: i32) -> Option<(ImageSrc, u32, u32)> {
     let k = (key.to_string(), px);
     if let Some(p) = JUMBO.with(|j| j.borrow().1.get(&k).cloned()) {
         return p;
@@ -293,7 +294,10 @@ pub(crate) fn jumbo(key: &str, px: i32) -> Option<ImageSrc> {
             let png = crate::infrastructure::icons::jumbo_png((!dir && !key.is_empty()).then_some(key), dir).unwrap_or_default();
             j.0.insert(key.to_string(), png);
         }
-        crate::support::png_pixels(&j.0[key], px).map(rgba).and_then(|p| src(p, ratio()))
+        crate::support::png_pixels(&j.0[key], px).map(rgba).and_then(|p| {
+            let (w, h) = (p.1, p.2);
+            src(p, ratio()).map(|s| (s, w, h))
+        })
     });
     JUMBO.with(|j| j.borrow_mut().1.insert(k, pic.clone()));
     pic

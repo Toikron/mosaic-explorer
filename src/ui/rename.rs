@@ -41,6 +41,8 @@ thread_local! {
     /// Explorer's New > … just picked: the folder, the names in it before (lowercased), until when to look for
     /// the new one.
     static NEW_IN: RefCell<Option<(String, HashSet<String>, Instant)>> = const { RefCell::new(None) };
+    /// The rest of a selection renamed with it: each to the typed name and a number, as Explorer's.
+    static RENAME_ALL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The path being renamed in pane `id`, if any (tracked).
@@ -59,7 +61,9 @@ pub(crate) fn start(id: PaneId) {
     let l = state::list_untracked(id);
     let Some(i) = l.focus.filter(|&i| super::pane::sel_has(&l.sel, i)).or_else(|| l.sel.first().map(|s| s.0)) else { return };
     super::pane::show_row(id, i);
-    let Some(row) = super::search::row_at(id, i) else { return };
+    let Some(row) = super::search::row_at(id, i).filter(|r| !r.head) else { return };
+    let rest = if l.count() > 1 { super::search::sel_paths(id).into_iter().filter(|p| *p != row.path).collect() } else { Vec::new() };
+    RENAME_ALL.with(|r| *r.borrow_mut() = rest);
     let name = std::path::Path::new(&row.path).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let stem = if row.is_dir { name.len() } else { name.rfind('.').filter(|&k| k > 0).unwrap_or(name.len()) };
     let wrap = state::pane_untracked(id).is_some_and(|p| p.grid);
@@ -75,12 +79,16 @@ pub(crate) fn end(keep: bool) {
     let s = global::<Renaming>();
     let Some(f) = s.with_untracked(|r| r.0.clone()) else { return };
     s.set(Renaming(None));
+    let rest = RENAME_ALL.with(|r| std::mem::take(&mut *r.borrow_mut()));
     super::pane::focus_list(f.pane);
     let typed = TEXT.with(|t| t.borrow().clone());
     let name = typed.trim().trim_end_matches(['.', ' ']).to_string();
     let from = std::path::Path::new(&f.path);
     if !keep || name.is_empty() || from.file_name().is_some_and(|n| n.to_string_lossy() == name) {
         return;
+    }
+    if !rest.is_empty() {
+        return rename_all(f.pane, &name, std::iter::once(f.path).chain(rest).collect());
     }
     let to = from.with_file_name(&name).to_string_lossy().into_owned();
     // never over another file (Windows' rename replaces it, unrecoverably); a change of case only is the same file
@@ -96,6 +104,33 @@ pub(crate) fn end(keep: bool) {
         Err(e) => t("status.failed").replace("{e}", &e.to_string()),
     };
     if let Some(win) = state::pane_untracked(f.pane).map(|p| p.win) {
+        actions::flash(win, msg);
+    }
+    super::search::relist_soon();
+}
+
+/// A selection renamed together: `name (1)`, `name (2)`… in list order from the one typed over, each keeping its
+/// own extension, as Explorer does. A number already taken is skipped (`rename_all`).
+fn rename_all(pane: PaneId, name: &str, paths: Vec<String>) {
+    let exact = crate::infrastructure::fileops::exact;
+    let to = crate::support::numbered(name, &paths, |p| exact(p).exists());
+    super::preview::release(&paths);
+    let (mut done, mut err) = (Vec::new(), None);
+    for (p, to) in paths.iter().zip(to) {
+        match std::fs::rename(exact(p), exact(&to)) {
+            Ok(()) => done.push((to, p.clone())),
+            Err(e) => err = Some(e),
+        }
+    }
+    let msg = match err {
+        Some(e) => t("status.failed").replace("{e}", &e.to_string()),
+        None => t("status.renamed").replace("{name}", &done.first().map_or(String::new(), |d| d.0.rsplit('\\').next().unwrap_or("").to_string())),
+    };
+    if let Some((first, _)) = done.first() {
+        listed_soon(first, false);
+        actions::did(Undo::Moved(done));
+    }
+    if let Some(win) = state::pane_untracked(pane).map(|p| p.win) {
         actions::flash(win, msg);
     }
     super::search::relist_soon();
@@ -133,6 +168,7 @@ pub(crate) fn listed(id: PaneId) {
     let Some(args) = r.shown else { return };
     let hits = crate::find(&args, 0, r.matches.min(5000), &super::search::backend().handle()).hits;
     if let Some(k) = hits.iter().position(|h| h.path.eq_ignore_ascii_case(&p)) {
+        let k = super::search::row_of(id, k);
         LISTED.with(|l| *l.borrow_mut() = None);
         super::pane::set_sel(id, vec![(k, k)], Some(k), Some(Some(k)));
         super::pane::show_row(id, k);

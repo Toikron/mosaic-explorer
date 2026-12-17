@@ -14,13 +14,12 @@ use nsh_core::prelude::*;
 use super::actions::{self, Act};
 use super::grid::{Geom, G};
 use super::icons;
-use super::metrics::{label, FONT, HEAD_H, LH, ROW_H, SB};
+use super::metrics::{label, FONT, HEAD_H, LH, REG, ROW_H, SB};
 use super::search::{self, row_at, Row};
 use super::state::{self, list_untracked, update_list, PaneId, Rect, WinId};
 use super::theme::{c, hex, now};
 
-/// The columns' default widths (`COLS_DEFAULT`): Name's share of Name + Path, Size, Type, Modified.
-const COLS_DEFAULT: (f64, [i32; 3]) = (0.7539, [71, 76, 70]);
+use crate::support::{COLS_DEFAULT, NCOL};
 /// Seconds items take to slide to their new place after a live refresh.
 const SLIDE: f64 = 0.25;
 /// Seconds a file that just appeared stays outlined.
@@ -45,8 +44,21 @@ struct Memos {
 thread_local! {
     static MEMOS: RefCell<HashMap<PaneId, (u64, Memos)>> = RefCell::new(HashMap::new());
     static MEMO_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The settings the rows show (column widths, folder colour): made once, with the first pane.
-    static PREFS: std::cell::OnceCell<Memo<((f64, [i32; 3]), bool)>> = const { std::cell::OnceCell::new() };
+    /// The settings the rows show: made once, with the first pane.
+    static PREFS: std::cell::OnceCell<Memo<RowPrefs>> = const { std::cell::OnceCell::new() };
+}
+/// The settings the rows show: the columns' widths and which are hidden, folder names coloured, extensions shown,
+/// item check boxes.
+#[derive(Clone, Copy, PartialEq)]
+struct RowPrefs {
+    colw: (f64, [i32; NCOL - 2]),
+    col_off: u8,
+    folder_color: bool,
+    show_ext: bool,
+    checks: bool,
+}
+fn row_prefs_of(p: &state::Prefs) -> RowPrefs {
+    RowPrefs { colw: p.colw, col_off: p.col_off, folder_color: p.folder_color, show_ext: p.show_ext, checks: p.checks }
 }
 fn memos(id: PaneId) -> Option<Memos> {
     MEMOS.with(|m| m.borrow().get(&id).map(|x| x.1))
@@ -56,7 +68,7 @@ fn make_memos(id: PaneId) {
     PREFS.with(|p| {
         p.get_or_init(|| {
             // owned by the root, never disposed: made outside any view's owner
-            Owner::detached().run(|| computed(|| state::store().with(|s| (s.prefs.colw, s.prefs.folder_color))))
+            Owner::detached().run(|| computed(|| state::store().with(|s| row_prefs_of(&s.prefs))))
         });
     });
     let m = Memos {
@@ -77,14 +89,18 @@ fn make_memos(id: PaneId) {
         })
     });
 }
-fn prefs_memo() -> Option<Memo<((f64, [i32; 3]), bool)>> {
+fn prefs_memo() -> Option<Memo<RowPrefs>> {
     PREFS.with(|p| p.get().copied())
 }
-fn folder_color() -> bool {
+/// The settings the rows show, tracked.
+fn row_prefs() -> RowPrefs {
     match prefs_memo() {
-        Some(m) => m.with(|p| p.1),
-        None => folder_color(),
+        Some(m) => m.get(),
+        None => state::store().with(|s| row_prefs_of(&s.prefs)),
     }
+}
+fn folder_color() -> bool {
+    row_prefs().folder_color
 }
 
 fn matches(id: PaneId) -> usize {
@@ -138,13 +154,10 @@ pub(crate) fn geom_untracked(id: PaneId) -> Geom {
     untracked(|| geom(id))
 }
 
-/// The Name, Path, Size, Type, Modified columns across `width` (`native.rs` `cols`).
-pub(crate) fn cols(width: f32) -> [(i32, i32); 5] {
-    let (f, [s, t, m]) = match prefs_memo() {
-        Some(m) => m.with(|p| p.0),
-        None => state::store().with(|s| s.prefs.colw),
-    };
-    crate::support::fit_cols(width as i32, 16, 10, f, [s, t, m], 180, 60, rtl())
+/// The columns ([`crate::support::col_defs`]) across `width`; a hidden one has no width (`native.rs` `cols`).
+pub(crate) fn cols(width: f32) -> [(i32, i32); NCOL] {
+    let p = row_prefs();
+    crate::support::fit_cols(width as i32, 16, 10, p.colw.0, p.colw.1, p.col_off, 180, 60, rtl())
 }
 
 // ---- selection: sorted, disjoint, non-adjacent inclusive ranges (`Sel`) ---------------------------------------
@@ -236,6 +249,53 @@ pub(crate) fn select_all(id: PaneId) {
     }
 }
 
+/// Edit > Select none (the focus kept), or Invert selection: every item not selected, and none of those that were
+/// (`invert_sel`).
+pub(crate) fn select_some(id: PaneId, invert: bool) {
+    let l = list_untracked(id);
+    if !invert {
+        return set_sel(id, Vec::new(), l.focus, Some(None));
+    }
+    let n = geom_untracked(id).matches;
+    let mut s = Vec::new();
+    let mut at = 0;
+    for &(a, b) in &l.sel {
+        if a > at {
+            s.push((at, a - 1));
+        }
+        at = b + 1;
+    }
+    if at < n {
+        s.push((at, n - 1));
+    }
+    set_sel(id, s, l.focus, None);
+}
+
+/// A letter typed in the list (unless typing searches): the next item whose name starts with what was typed
+/// within a second of each other selected, as in Explorer; the same letter again goes on to the next one with it
+/// (`jump`).
+fn jump(id: PaneId, c: char) {
+    thread_local!(static TYPED: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) });
+    let now_t = Instant::now();
+    let mut typed = TYPED.with(|t| t.borrow_mut().take()).filter(|t| now_t - t.1 < Duration::from_secs(1)).map_or(String::new(), |t| t.0);
+    typed.extend(c.to_lowercase());
+    TYPED.with(|t| *t.borrow_mut() = Some((typed.clone(), now_t)));
+    let first = typed.chars().next().unwrap_or(c);
+    let (want, skip) = match typed.chars().all(|x| x == first) {
+        true => (first.to_string(), 1), // "aaa": the next one starting with a
+        false => (typed, 0),
+    };
+    let n = geom_untracked(id).matches;
+    let from = list_untracked(id).focus.map_or(0, |f| f + skip);
+    // ponytail: looks through 50,000 items at most (a search of everything has millions)
+    for k in 0..n.min(50_000) {
+        let i = (from + k) % n;
+        if row_at(id, i).is_some_and(|r| !r.head && r.name.to_lowercase().starts_with(&want)) {
+            return move_to(id, i as isize, false);
+        }
+    }
+}
+
 /// The keyboard's move to item `n` (Shift: extending from the anchor) (`move_to`).
 fn move_to(id: PaneId, n: isize, extend: bool) {
     let m = geom_untracked(id).matches;
@@ -261,7 +321,7 @@ enum Press {
     /// On empty space: a selection band from (x, y) (y in content coordinates) to (cx, cy) (list coordinates).
     Band { x: f32, y: f64, cx: f32, cy: f32, xor: bool, base: Vec<(usize, usize)>, shown: bool },
     /// The edge after column `k`, grabbed at `x0` (window points) with the columns as they were.
-    Col { k: usize, x0: f32, w0: [i32; 5] },
+    Col { k: usize, x0: f32, w0: [i32; NCOL] },
     /// The scroll bar's thumb, grabbed this far below its top.
     Sb(f32),
 }
@@ -750,10 +810,18 @@ fn ldown(id: PaneId, x: f32, y: f32, ctrl: bool, shift: bool) {
     if on_sb(id, x) {
         return sb_down(id, y); // a list that fits has no thumb: the strip does nothing, as before
     }
-    update_list(id, |l| l.hover = None);
     let g = geom_untracked(id);
+    let ticked = g.item_at(x, y, list_untracked(id).y).filter(|&i| check_box(id, i).is_some_and(|r| r.contains(x, y))); // before hover goes
+    update_list(id, |l| l.hover = None);
     let l = list_untracked(id);
     let press = match g.item_at(x, y, l.y) {
+        // an item's check box: it alone added or taken out
+        Some(i) if ticked == Some(i) => return click(id, i, true, false),
+        // a Group by heading: its group selected
+        Some(i) if !ctrl && !shift && search::group_rows(id, i).is_some() => {
+            let (a, b) = search::group_rows(id, i).unwrap_or((i, i));
+            return set_sel(id, vec![(a, b)], Some(i), Some(Some(a)));
+        }
         Some(i) => {
             let mut defer = false;
             let again = !ctrl && !shift && sel_count(&l.sel) == 1 && sel_has(&l.sel, i) && name_box(id, i).contains(x, y);
@@ -867,7 +935,7 @@ fn dbl(id: PaneId, x: f32, y: f32, ctrl: bool, shift: bool) {
         return;
     }
     let g = geom_untracked(id);
-    let Some(r) = g.item_at(x, y, list_untracked(id).y).and_then(|i| row_at(id, i)) else { return };
+    let Some(r) = g.item_at(x, y, list_untracked(id).y).and_then(|i| row_at(id, i)).filter(|r| !r.head) else { return };
     let Some(win) = win_of(id) else { return };
     match (r.is_dir, ctrl, shift) {
         (true, true, _) => super::tabs::new_tab(win, &search::browse_q(&r.path), false),
@@ -911,7 +979,7 @@ fn mid_down(id: PaneId, x: f32, y: f32) {
         return stop_auto(id);
     }
     let g = geom_untracked(id);
-    let dir = g.item_at(x, y, list_untracked(id).y).and_then(|i| row_at(id, i)).filter(|r| r.is_dir).map(|r| r.path);
+    let dir = g.item_at(x, y, list_untracked(id).y).and_then(|i| row_at(id, i)).filter(|r| r.is_dir && !r.head).map(|r| r.path);
     if let (Some(d), Some(win)) = (dir, win_of(id)) {
         return super::tabs::new_tab(win, &search::browse_q(&d), true);
     }
@@ -993,6 +1061,25 @@ pub(crate) fn name_box(id: PaneId, i: usize) -> Rect {
     g.name_box(i, list_untracked(id).y, c, rtl())
 }
 
+/// Item `i`'s check box in pane `id`'s list, when it shows one (View > Item check boxes; on the items pointed at
+/// or selected): over the icon in the list, in the tile's corner (`check_box`).
+fn check_box(id: PaneId, i: usize) -> Option<Rect> {
+    let l = list_untracked(id);
+    if !untracked(row_prefs).checks || !(sel_has(&l.sel, i) || l.hover == Some(i)) || search::row_shown(id, i).is_none_or(|r| r.head) {
+        return None;
+    }
+    let g = geom_untracked(id);
+    let (x, top) = g.spot(i, l.y);
+    let (x, top) = (x as f32, top.round() as f32);
+    let (left, top) = if g.grid {
+        (x + G + 4.0, top + G + 4.0)
+    } else {
+        let c = untracked(|| cols(g.cw()))[0];
+        (if rtl() { (c.1 - 17) as f32 } else { (c.0 + 1) as f32 }, top + ((g.rh() - 16.0) / 2.0).trunc())
+    };
+    Some(Rect::new(left, top, 16.0, 16.0))
+}
+
 /// The item at (x, y) of pane `id`'s list (`item_at`): on its clickable box, else None (empty space).
 pub(crate) fn item_at(id: PaneId, x: f32, y: f32) -> Option<usize> {
     geom_untracked(id).item_at(x, y, list_untracked(id).y)
@@ -1007,24 +1094,23 @@ pub(crate) fn item_spot(id: PaneId, i: usize) -> (f32, f32) {
 
 /// The edge after column `k` dragged to window x `x` (grabbed at `x0`, columns `w0` then): every pane's columns
 /// take the new widths (`drag_col`).
-fn drag_col(k: usize, x0: f32, w0: [i32; 5], x: f32) {
+fn drag_col(k: usize, x0: f32, w0: [i32; NCOL], x: f32) {
     let d = (if rtl() { x0 - x } else { x - x0 }).round() as i32;
-    let w = crate::support::col_resize(w0, k, d, 40);
+    let Some(j) = (k + 1..NCOL).find(|&j| w0[j] > 0) else { return };
+    let w = crate::support::col_resize(w0, k, j, d, 40);
     let old = state::store().with_untracked(|s| s.prefs.colw);
     let f = if w[0] > 0 && w[1] > 0 { w[0] as f64 / (w[0] + w[1]) as f64 } else { old.0 };
     // a column that's out keeps the width it comes back with
-    let keep = |k: usize, o: i32| if w0[k] > 0 { w[k] } else { o };
-    let [s, t, m] = old.1;
-    let colw = (f.clamp(0.05, 0.95), [keep(2, s), keep(3, t), keep(4, m)]);
+    let colw = (f.clamp(0.05, 0.95), std::array::from_fn(|i| if w0[i + 2] > 0 { w[i + 2] } else { old.1[i] }));
     if colw != old {
         state::update_prefs(|p| p.colw = colw);
     }
 }
 
 /// The widths of the columns as they are now in a list `width` wide.
-fn col_widths(width: f32) -> [i32; 5] {
+fn col_widths(width: f32) -> [i32; NCOL] {
     let cs = untracked(|| cols(width));
-    let mut w = [0; 5];
+    let mut w = [0; NCOL];
     for (k, c) in cs.iter().enumerate() {
         w[k] = c.1 - c.0;
     }
@@ -1162,10 +1248,12 @@ fn header(id: PaneId) -> impl IntoElement {
     };
     // a column gap pointed at or dragged: a thin bar shows where it grabs; at rest, a faint tick (`ColEdge`)
     let edge = move |k: usize| {
+        // between column k and the next one shown
         let at = move || {
             let cs = cols(width());
             let on = |k: usize| cs[k].1 > cs[k].0;
-            (on(k) && on(k + 1)).then(|| if rtl() { (cs[k].0 + cs[k + 1].1) / 2 } else { (cs[k].1 + cs[k + 1].0) / 2 } as f32)
+            let j = (k + 1..NCOL).find(|&j| on(j))?;
+            on(k).then(|| if rtl() { (cs[k].0 + cs[j].1) / 2 } else { (cs[k].1 + cs[j].0) / 2 } as f32)
         };
         let lit = move || look(id, |l| l.edge_drag == Some(k) || (l.edge_drag.is_none() && l.edge_hot == Some(k)));
         view()
@@ -1220,14 +1308,34 @@ fn header(id: PaneId) -> impl IntoElement {
         .mr(px(SB))
         // the main window passed a wheel turn over the header on to the list
         .on_wheel(move |e: &WheelEvent| wheel_ev(id, e))
+        // which columns show, as in Explorer (`col_menu`)
+        .on_context_menu(move |e: &ContextMenuEvent| col_menu(id, e.page_position.x.0, e.page_position.y.0))
         .child(view().absolute().top(px(0.0)).bottom(px(0.0)).left(px(6.0)).right(px(0.0)).rounded(px(8.0)).border(px(1.0)).bg(c(|t| t.card)).border_color(c(|t| t.line)));
-    for k in 0..5 {
+    for k in 0..NCOL {
         v = v.child(col(k));
     }
-    for k in 0..4 {
+    for k in 0..NCOL - 1 {
         v = v.child(edge(k));
     }
     v
+}
+
+/// Right-click on the list's column headers: which columns show, as in Explorer (Name always does) (`col_menu`).
+fn col_menu(id: PaneId, x: f32, y: f32) {
+    let Some(win) = win_of(id) else { return };
+    let off = state::store().with_untracked(|s| s.prefs.col_off);
+    let items = crate::support::col_defs()[1..]
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            super::menu::Item::new(c.0, move || {
+                state::update_prefs(|p| p.col_off ^= 1 << (k + 1));
+                super::save();
+            })
+            .checked(off & (1 << (k + 1)) == 0)
+        })
+        .collect();
+    super::menu::popup(win, x, y, items);
 }
 
 /// A tooltip's look: the card, its line, the 12 px text.
@@ -1640,7 +1748,8 @@ fn item_view(id: PaneId, item: Memo<Option<usize>>, grid: bool) -> AnyElement {
     let renaming = move || super::rename::renaming(id).is_some_and(|p| data.with(|r| r.as_ref().is_some_and(|r| r.path == p)));
     let sel = move || item.get().is_some_and(|i| lw(id, |l| sel_has(&l.sel, i))) && !renaming();
     let hover = move || item.get().is_some_and(|i| lw(id, |l| l.hover == Some(i))) && !renaming();
-    let fade = move || if data.with(|r| r.as_ref().is_some_and(|r| r.hidden)) { 0.5_f32 } else { 1.0 };
+    // hidden files, and files cut to the clipboard until pasted, drawn faded, as Explorer does
+    let fade = move || if data.with(|r| r.as_ref().is_some_and(|r| r.hidden || is_cut(&r.path))) { 0.5_f32 } else { 1.0 };
     // its place in the row (its cell in the grid), while it slides there after a live refresh
     let at = move || {
         let i = item.get()?;
@@ -1668,7 +1777,7 @@ fn shell_warm() {
 
 /// The outline around a file that just came in (`glow`), over the box `inset` in from the row's or tile's edges, radius `rad`.
 fn glow_view(id: PaneId, data: Memo<Option<Row>>, inset: (f32, f32, f32, f32), rad: f32) -> impl IntoElement {
-    let gl = move || data.with(|r| r.as_ref().and_then(|r| glow(id, &r.path)));
+    let gl = move || data.with(|r| r.as_ref().filter(|r| !r.head).and_then(|r| glow(id, &r.path)));
     let (l, t, r, b) = inset;
     view()
         .absolute()
@@ -1691,6 +1800,59 @@ fn is_link(name: &str) -> bool {
     matches!(crate::ext_of(name).as_deref(), Some("lnk" | "url"))
 }
 
+/// The name a row or tile shows: without its extension when View > Show file name extensions is off (`report` for
+/// `report.pdf`); a folder's, a heading's whole.
+fn shown_name(r: &Row) -> String {
+    if row_prefs().show_ext || r.is_dir || r.head {
+        r.name.clone()
+    } else {
+        crate::support::stem(&r.name).to_string()
+    }
+}
+
+/// An item check box (View > Item check boxes), 16 points square at (`x`, `y`) in its row or tile: ticked (in the
+/// accent colour) when the item is selected (`check_mark`).
+fn check_view(x: impl Fn() -> f32 + 'static, y: f32, shown: impl Fn() -> bool + Copy + 'static, on: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
+    view()
+        .absolute()
+        .left(move || px(x()))
+        .top(px(y))
+        .w(px(16.0))
+        .h(px(16.0))
+        .rounded(px(3.0))
+        .border(move || px(if on() { 0.0 } else { 1.0 }))
+        .bg(move || hex(if on() { now().accent } else { now().bg }))
+        .border_color(c(|t| t.muted))
+        .opacity(move || if shown() { 1.0_f32 } else { 0.0 })
+        .child(canvas(move || if on() { super::paint::check(8.0, 8.0, 16.0 * 0.28, hex(now().bg), 1.6) } else { Painter::new() }).absolute().inset(px(0.0)))
+}
+
+// ---- files cut to the clipboard (`CUT`, `cut_changed`) --------------------------------------------------------
+
+/// The files cut to the clipboard (here or in Explorer), lowercased: drawn faded until pasted, as Explorer does.
+#[derive(Clone, Default, PartialEq)]
+struct Cut(HashSet<String>);
+
+/// Whether `path` is cut to the clipboard (tracked).
+fn is_cut(path: &str) -> bool {
+    global::<Cut>().with(|c| !c.0.is_empty() && c.0.contains(&path.to_lowercase()))
+}
+
+/// The clipboard looked at (with the index's poll, and after a cut or copy here): when it changed, its cut files
+/// read again (the old window heard `WM_CLIPBOARDUPDATE`).
+pub(crate) fn cut_poll() {
+    thread_local!(static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    let n = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    if SEEN.replace(n) == n {
+        return;
+    }
+    let cut: HashSet<String> = crate::shell::clipboard_get().filter(|c| c.1).map(|c| c.0.iter().map(|f| f.to_lowercase()).collect()).unwrap_or_default();
+    let g = global::<Cut>();
+    if g.with_untracked(|c| c.0 != cut) {
+        g.set(Cut(cut));
+    }
+}
+
 /// A list row (`paint_list`, list): its box, its icon, its five columns.
 fn row(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool + Copy + 'static, hover: impl Fn() -> bool + Copy + 'static, fade: impl Fn() -> f32 + Copy + 'static) -> impl IntoElement {
     let cw = move || lw(id, |l| l.w) - SB;
@@ -1703,11 +1865,13 @@ fn row(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool +
         }
     };
     // the icon: the file's own (exe/lnk) or its type's, centered in an 18 px box at the Name column's near edge
+    let head = move || data.with(|r| r.as_ref().is_some_and(|r| r.head));
+    let checks = move || row_prefs().checks && (sel() || hover()) && !head();
     let icon = computed(move || {
         icons::pics();
         let il = in_list(id);
         data.with(|r| {
-            let r = r.as_ref()?;
+            let r = r.as_ref().filter(|r| !r.head)?;
             let key = icons::icon_key(&r.path, r.is_dir, false, il);
             let own = icons::is_own(&r.path, &r.name, r.is_dir, il);
             let pic = if own || key != r.path { icons::own(&key).flatten() } else { None };
@@ -1739,12 +1903,15 @@ fn row(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool +
         let content = move || {
             let s = data
                 .with(|r| {
-                    r.as_ref().map(|r| match k {
-                        0 => r.name.clone(),
+                    r.as_ref().filter(|r| !r.head).map(|r| match k {
+                        0 => shown_name(r),
                         1 => r.dir.clone(),
                         2 => r.size_s.clone(),
                         3 => r.ty.clone(),
-                        _ => r.date.clone(),
+                        4 => r.date.clone(),
+                        5 => r.created.clone(),
+                        6 => r.accessed.clone(),
+                        _ => r.attrs.clone(),
                     })
                 })
                 .unwrap_or_default();
@@ -1794,7 +1961,8 @@ fn row(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool +
         .child(glow_view(id, data, (6.0, 2.0, 0.0, 2.0), 6.0))
         .child(super::tabs_follow::cmp_view(id, data, (6.0, 2.0, 0.0, 2.0)))
         .child(
-            view().absolute().top(px(2.0)).bottom(px(2.0)).w(px(18.0)).left(move || px(icon_x())).items_center().justify_center().opacity(fade).child(dynamic(move || {
+            // the check box takes the icon's place
+            view().absolute().top(px(2.0)).bottom(px(2.0)).w(px(18.0)).left(move || px(icon_x())).items_center().justify_center().opacity(move || if checks() { 0.0 } else { fade() }).child(dynamic(move || {
                 icon.get().map(|(pic, link)| {
                     let mut v = view().relative().child(image(pic.clone()));
                     if link {
@@ -1806,10 +1974,38 @@ fn row(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool +
                 })
             })),
         );
-    for k in 0..5 {
+    for k in 0..NCOL {
         v = v.child(cell(k));
     }
-    v
+    let check_x = move || {
+        let c = cols(cw())[0];
+        (if rtl() { c.1 - 17 } else { c.0 + 1 }) as f32
+    };
+    // Group by's heading: its name and count in the accent colour, a line to the row's end
+    let title = move || data.with(|r| r.as_ref().filter(|r| r.head).map(|r| r.name.clone())).unwrap_or_default();
+    let line_x = move || 16.0 + measure_text(REG, &title()).0.ceil() + 10.0;
+    v.child(check_view(check_x, ((ROW_H - 16.0) / 2.0).trunc(), checks, sel))
+        .child(
+            view()
+                .absolute()
+                .top(px(ty))
+                .left(px(16.0))
+                .w(move || px((cw() - 40.0).max(1.0)))
+                .h(px(LH))
+                .overflow_hidden()
+                .opacity(move || if head() { 1.0_f32 } else { 0.0 })
+                .text_color(c(|t| t.accent))
+                .child(dynamic(move || text(title()).font_family(FONT).text_size(px(12.0)).line_height(nsh_core::LineHeight::Points(Points(LH))).whitespace_nowrap().truncate().w_full())),
+        )
+        .child(
+            view()
+                .absolute()
+                .top(px((ROW_H / 2.0).floor()))
+                .h(px(1.0))
+                .left(move || px(line_x()))
+                .w(move || px((cw() - 16.0 - line_x()).max(0.0)))
+                .bg(move || hex(now().line).opacity(if head() && line_x() < cw() - 16.0 { 1.0 } else { 0.0 })),
+        )
 }
 
 /// A grid tile (`paint_list`, grid): its box, its thumbnail (or the type's jumbo icon), its two-line label.
@@ -1825,7 +2021,8 @@ fn tile(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool 
         }
     };
     // the thumbnail: contained in the preview box, never enlarged past its own size; until then the type's
-    // jumbo icon filling the box
+    // jumbo icon filling the box, one with nothing that big (a 48 px .ahk icon) at its own size in the middle, as
+    // Explorer draws it, not stretched into a blur
     let pic = computed(move || {
         icons::pics();
         let il = in_list(id);
@@ -1834,10 +2031,15 @@ fn tile(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool 
             let r = r.as_ref()?;
             let key = icons::icon_key(&r.path, r.is_dir, true, il);
             match super::thumbs::get(&key).flatten() {
-                Some(p) => Some((p, is_link(&r.name), true)),
+                Some(p) => Some((p, is_link(&r.name), true, (ts, ts))),
                 None => {
-                    let px = ((ts * icons::ratio()).round() as i32).min(256);
-                    icons::jumbo(&icons::type_key(&r.name, r.is_dir), px).map(|p| (p, false, false))
+                    let ratio = icons::ratio();
+                    let px = ((ts * ratio).round() as i32).min(256);
+                    icons::jumbo(&icons::type_key(&r.name, r.is_dir), px).map(|(p, w, h)| {
+                        let tp = ts * ratio;
+                        let k = (tp / w as f32).min(tp / h as f32).min(ratio.max(1.0));
+                        (p, false, false, ((w as f32 * k).round() / ratio, (h as f32 * k).round() / ratio))
+                    })
                 }
             }
         })
@@ -1890,11 +2092,11 @@ fn tile(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool 
                 .justify_center()
                 .opacity(fade)
                 .child(dynamic(move || {
-                    pic.get().map(|(p, link, thumb)| {
+                    pic.get().map(|(p, link, thumb, (dw, dh))| {
                         let ts = tile();
                         let img = image(p.clone()).object_fit(if thumb { ResizeMode::ScaleDown } else { ResizeMode::Contain });
                         let mut v = view().relative();
-                        v = if thumb { v.max_w(px(ts)).max_h(px(ts)).child(img.max_w(px(ts)).max_h(px(ts))) } else { v.w(px(ts)).h(px(ts)).child(img.w(px(ts)).h(px(ts))) };
+                        v = if thumb { v.max_w(px(ts)).max_h(px(ts)).child(img.max_w(px(ts)).max_h(px(ts))) } else { v.w(px(dw)).h(px(dh)).child(img.w(px(dw)).h(px(dh))) };
                         if link {
                             if let Some((s, b)) = icons::badge(ts, ts) {
                                 v = v.child(image(b).absolute().left(px(0.0)).bottom(px(0.0)).w(px(s)).h(px(s)));
@@ -1915,7 +2117,7 @@ fn tile(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool 
                 .opacity(fade)
                 .text_color(color)
                 .child(dynamic(move || {
-                    let s = data.with(|r| r.as_ref().map(|r| r.name.clone())).unwrap_or_default();
+                    let s = data.with(|r| r.as_ref().map(shown_name)).unwrap_or_default();
                     marked(&s, &terms(id))
                         .font_family(FONT)
                         .text_size(px(12.0))
@@ -1926,6 +2128,7 @@ fn tile(id: PaneId, base: View, data: Memo<Option<Row>>, sel: impl Fn() -> bool 
                         .w_full()
                 })),
         )
+        .child(check_view(|| G + 4.0, G + 4.0, move || row_prefs().checks && (sel() || hover()), sel))
         .child(
             view()
                 .absolute()
@@ -2042,14 +2245,21 @@ pub(crate) fn key(id: PaneId, e: &KeyEvent) {
     }
 }
 
-/// A key no window binding took, with the list focused: a character typed goes to the search box (`WM_CHAR` on
-/// the list): a list like Home is replaced (it takes no words), a folder listing gets the word after a space
-/// (narrowing that folder), anything else gets it at the end.
+/// A key no window binding took, with the list focused (`WM_CHAR` on the list): a character typed selects the next
+/// item whose name starts so, as in Explorer (`jump`); with Search > Type in the list to search, it goes to the
+/// search box instead: a list like Home is replaced (it takes no words), a folder listing gets the word after a
+/// space (narrowing that folder), anything else gets it at the end.
 fn typed(id: PaneId, e: &KeyEvent) {
     let m = e.modifiers;
     let k = e.key.as_str();
     // (AltGr's characters are typed: `\`, `@`, `|` on many layouts)
     if (m.ctrl || m.alt) && !m.alt_graph || m.cmd || k.chars().count() != 1 || k.chars().next().is_some_and(|c| c.is_control()) {
+        return;
+    }
+    if !state::store().with_untracked(|s| s.prefs.type_search) {
+        if let Some(c) = k.chars().next() {
+            jump(id, c);
+        }
         return;
     }
     let Some(win) = win_of(id) else { return };

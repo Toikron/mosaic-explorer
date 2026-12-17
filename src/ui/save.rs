@@ -671,7 +671,7 @@ pub(crate) fn bar(win: WinId) -> AnyElement {
         let Some(id) = state::focus_of(win) else { return };
         let sel = state::list(id).sel;
         let _ = state::result(id).gen;
-        let rows: Vec<(String, bool)> = untracked(|| sel.iter().flat_map(|&(a, b)| a..=b).take(10_000).filter_map(|i| search::row_at(id, i)).map(|r| (r.path, r.is_dir)).collect());
+        let rows: Vec<(String, bool)> = untracked(|| sel.iter().flat_map(|&(a, b)| a..=b).take(10_000).filter_map(|i| search::row_at(id, i)).filter(|r| !r.head).map(|r| (r.path, r.is_dir)).collect());
         untracked(|| picked(id, rows));
     });
     let col = 16.0 + width(label_of(kind)).max(if types.is_empty() { 0.0 } else { width(t("save.type_label")) }) + 8.0;
