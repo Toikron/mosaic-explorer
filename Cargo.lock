@@ -549,7 +549,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -671,7 +671,7 @@ checksum = "7faf4684e58845f735514afb09ff7404ab7c26faf9f4d84dbc783a691256ee07"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix 1.1.5",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -882,7 +882,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -1080,7 +1080,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "174362052ac8354d7e0c8be593872c476f204f83e6c4987d9ba760a3d801de26"
 dependencies = [
  "io-lifetimes 3.0.2",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1442,8 +1442,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.9.0"
-source = "git+https://github.com/longbridge/nsh?rev=c5b3ab267b33b957834695c9f8e43a21e793e28f#c5b3ab267b33b957834695c9f8e43a21e793e28f"
+version = "0.10.0"
+source = "git+https://github.com/longbridge/nsh?tag=v0.10.0#138a434c038b0d7604eb8eaf82719aeb882629b2"
 dependencies = [
  "chrono",
  "html5ever",
@@ -1461,8 +1461,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.9.0"
-source = "git+https://github.com/longbridge/nsh?rev=c5b3ab267b33b957834695c9f8e43a21e793e28f#c5b3ab267b33b957834695c9f8e43a21e793e28f"
+version = "0.10.0"
+source = "git+https://github.com/longbridge/nsh?tag=v0.10.0#138a434c038b0d7604eb8eaf82719aeb882629b2"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -1495,8 +1495,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.9.0"
-source = "git+https://github.com/longbridge/nsh?rev=c5b3ab267b33b957834695c9f8e43a21e793e28f#c5b3ab267b33b957834695c9f8e43a21e793e28f"
+version = "0.10.0"
+source = "git+https://github.com/longbridge/nsh?tag=v0.10.0#138a434c038b0d7604eb8eaf82719aeb882629b2"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -1513,8 +1513,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.9.0"
-source = "git+https://github.com/longbridge/nsh?rev=c5b3ab267b33b957834695c9f8e43a21e793e28f#c5b3ab267b33b957834695c9f8e43a21e793e28f"
+version = "0.10.0"
+source = "git+https://github.com/longbridge/nsh?tag=v0.10.0#138a434c038b0d7604eb8eaf82719aeb882629b2"
 dependencies = [
  "imagesize 0.15.0",
  "proc-macro2",
@@ -1526,8 +1526,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.9.0"
-source = "git+https://github.com/longbridge/nsh?rev=c5b3ab267b33b957834695c9f8e43a21e793e28f#c5b3ab267b33b957834695c9f8e43a21e793e28f"
+version = "0.10.0"
+source = "git+https://github.com/longbridge/nsh?tag=v0.10.0#138a434c038b0d7604eb8eaf82719aeb882629b2"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -2081,7 +2081,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2132,7 +2132,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -2555,7 +2555,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3065,7 +3065,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3366,7 +3366,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
 dependencies = [
  "bitflags 2.13.2",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

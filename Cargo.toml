@@ -38,9 +38,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_WNet", "Win32_UI_Accessibility",
 ] }
 # the window (src/ui; docs/nsh-port.md): a Rust-only app, no QuickJS
-nsh-core = { git = "https://github.com/longbridge/nsh", rev = "c5b3ab267b33b957834695c9f8e43a21e793e28f" }
-nsh-base = { git = "https://github.com/longbridge/nsh", rev = "c5b3ab267b33b957834695c9f8e43a21e793e28f", default-features = false }
-nsh-platform-windows = { git = "https://github.com/longbridge/nsh", rev = "c5b3ab267b33b957834695c9f8e43a21e793e28f", default-features = false, features = ["svg"] }
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.10.0" }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.10.0", default-features = false }
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.10.0", default-features = false, features = ["svg"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
