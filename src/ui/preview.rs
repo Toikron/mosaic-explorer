@@ -1,10 +1,15 @@
 //! The preview panel at the right of the list (Alt+P), as `native_preview.rs` drew it: the one selected file, shown
 //! or played, under its name and details.
 //! - video and audio play with Media Foundation's media engine, under our own play / seek / time / volume bar
-//! - documents (PDF, Office, …) use the preview handler Explorer's preview pane would, which Windows runs in its
+//! - documents (Office, …) use the preview handler Explorer's preview pane would, which Windows runs in its
 //!   own process (prevhost): it draws into a child window NSH hosts in the body (`preview_native`)
-//! - text and code, folder and archive listings are drawn here, scrollable (wheel, scrollbar, middle-click)
-//! - pictures, and anything else, come from the shell's thumbnail helper at the pane's size (else the file's icon)
+//! - a PDF's pages are drawn by Windows (Windows.Data.Pdf) on a thread of their own, one under another
+//! - text and code, Markdown (formatted), font samples, folder and archive listings are drawn here, scrollable
+//!   (wheel, scrollbar, middle-click)
+//! - pictures (camera RAW too), and anything else, come from the shell's thumbnail helper at the pane's size (else
+//!   the file's icon); an SVG is drawn here. Ctrl+wheel and a double-click zoom a picture or a PDF, a drag moves it
+//! - the bar at the top: two toggles, Preview and Details (both on: the details under the preview), kept in the
+//!   settings (`preview_show`), as Loop and Autoplay under media are (`preview_loop`, `preview_autoplay`)
 //!
 //! The panel includes the divider strip at its left (`GAP`): its grip lights while the pointer is along it, and
 //! dragging the grip sizes the panel (`pvw` in the settings).
@@ -20,7 +25,7 @@ use nsh_core::prelude::*;
 
 use super::metrics::{label, width as text_w, LH};
 use super::preview_img as img;
-use super::preview_load::{self as load, Entry};
+use super::preview_load::{self as load, Entry, Look};
 use super::preview_native as nat;
 use super::search;
 use super::state::{self, Rect, WinId};
@@ -29,8 +34,12 @@ use super::theme::{c, hex, now};
 /// Width of the divider strip at the panel's left.
 pub(crate) const GAP: f32 = 8.0;
 const PAD: f32 = 12.0;
-/// The body's top: under the name and the details.
-const TOP: f32 = PAD + 2.0 * LH + 10.0;
+/// The bar at the top (the Preview and Details toggles), a hairline at its foot.
+const BAR: f32 = LH + 20.0;
+/// The body's top: under the bar, the name and the details.
+const TOP: f32 = BAR + PAD + 2.0 * LH + 10.0;
+/// The media controls: the seek bar across the pane, under it ▶, the time, the toggles, the speaker and the volume.
+const CTL_H: f32 = 18.0 + LH + 12.0;
 /// Consolas' line.
 const LINE: f32 = 12.0 * 1.17;
 /// A folder listing's row.
@@ -64,7 +73,9 @@ enum Body {
     Dir, // a folder's contents as clickable rows with icons
     Media,
     Handler,
-    Anim, // animated GIF, decoded and played frame-by-frame ourselves
+    Anim,  // animated GIF, decoded and played frame-by-frame ourselves
+    Props, // the Details alone: what Explorer's details pane lists
+    Pages, // a PDF's pages, drawn by Windows (Windows.Data.Pdf), one under another
 }
 
 /// The file shown and how.
@@ -81,15 +92,49 @@ struct Shown {
     note: &'static str,
     cut: bool,
     audio: bool,
+    /// The bar's toggles it was shown with (1 Preview, 2 Details, 3 both).
+    mode: u8,
 }
 
-/// The picture decoded for the box: its source, pixel size, and the size it was decoded for.
+/// The picture decoded for the box: its source, pixel size, the size it was decoded for and from which PNG.
 #[derive(Clone, PartialEq)]
 struct Pic {
     src: ImageSrc,
     w: u32,
     h: u32,
     size: i32,
+    from: usize,
+}
+
+/// A text in another font than Consolas (Markdown's, a font file's own), as runs that each look their way.
+#[derive(Clone, PartialEq, Debug)]
+struct Rich {
+    family: String,
+    size: f32,
+    runs: Vec<(String, Look)>,
+}
+
+/// One of a PDF's pages: its height per unit of width, its PNG once drawn, and how many times it was (a page drawn
+/// again, bigger, is decoded again).
+#[derive(Clone, PartialEq, Debug)]
+struct Page {
+    a: f32,
+    png: Option<std::sync::Arc<Vec<u8>>>,
+    ver: u32,
+}
+
+/// The bar's two toggles.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Btn {
+    Preview,
+    Details,
+}
+
+/// The media controls' icon toggles (a tooltip names each).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Opt {
+    Loop,
+    Autoplay,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -151,39 +196,169 @@ struct Pv {
     gap_hot: Signal<bool>,
     /// Pressed on a folder row (a click opens it).
     press: Signal<Option<usize>>,
+    /// The Details: name and value.
+    props: Signal<Rc<Vec<(String, String)>>>,
+    /// `Body::Text` in another font than Consolas.
+    rich: Signal<Option<Rc<Rich>>>,
+    /// Ctrl+wheel on a picture or a PDF: 1 fits it.
+    zoom: Signal<f32>,
+    /// A zoomed picture: its centre off the box's; a PDF: (its horizontal scroll, -).
+    pan: Signal<(f32, f32)>,
+    /// What's zoomed is being dragged about.
+    panning: Signal<bool>,
+    /// Bumped by each zoom step: the last one, settled, has the picture fetched (or the pages drawn) again.
+    zoom_seq: Signal<u64>,
+    /// The picture's size fetched (zooming in asks for a bigger one).
+    asked: Signal<i32>,
+    /// `Body::Pages`: each page, the pages in the file (only the first `PDF_MAX` are drawn), the width they're drawn
+    /// at (more once zoomed in), and the pages on screen decoded (with the `Page::ver` they're from).
+    pdf: Signal<Rc<Vec<Page>>>,
+    pdf_total: Signal<u32>,
+    pdf_w: Signal<u32>,
+    pdf_src: Signal<HashMap<usize, (ImageSrc, u32)>>,
 }
 
 thread_local! {
     static PVS: RefCell<HashMap<WinId, Pv>> = RefCell::new(HashMap::new());
     static ASKED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Each window's PDF thread: set, it stops.
+    static PDF_STOP: RefCell<HashMap<WinId, std::sync::Arc<std::sync::atomic::AtomicBool>>> = RefCell::new(HashMap::new());
+    /// Font files previewed: the family each was registered as.
+    static FONTS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// Pages being decoded: (window, page, `Page::ver`).
+    static PAGE_ASKED: RefCell<HashSet<(WinId, usize, u32)>> = RefCell::new(HashSet::new());
 }
 
-/// The body, and (for media) the control bar under it, in the panel (`rects`).
-fn rects(w: f32, h: f32, media: bool) -> (Rect, Rect) {
+/// Where things are in the panel (`rects`, `split`): the body, the media controls under it (for media), and the
+/// Details' box at the foot when both toggles are on (`info_rows` of them: as tall as its rows, up to 45% of the
+/// pane).
+fn rects(w: f32, h: f32, media: bool, info_rows: usize) -> (Rect, Rect, Option<Rect>) {
     let (left, top) = (GAP + PAD, TOP);
-    let mut body = Rect::ltrb(left, top, (w - PAD).max(left + 1.0), (h - PAD).max(top + 1.0));
+    let right = (w - PAD).max(left + 1.0);
+    let bottom = h - PAD;
+    let (mut end, mut info) = (bottom, None);
+    if info_rows > 0 {
+        let ih = (info_rows as f32 * (LH + 8.0)).min(((bottom - top) * 0.45).floor()).max(0.0);
+        let r = Rect::ltrb(left, bottom - ih, right, bottom);
+        end = r.y - 16.0;
+        info = Some(r);
+    }
+    let mut body = Rect::ltrb(left, top, right, end.max(top + 1.0));
     let mut ctl = Rect::default();
     if media {
-        ctl = Rect::ltrb(body.x, (body.bottom() - LH - 12.0).max(body.y), body.right(), body.bottom());
-        body.h = ((ctl.y - 8.0).max(body.y + 1.0)) - body.y;
+        // the controls keep their height in a short pane: the video gives way, then the title
+        let at = (body.bottom() - CTL_H).max(BAR + 4.0);
+        ctl = Rect::ltrb(body.x, at, body.right(), at + CTL_H);
+        body.h = (ctl.y - 8.0).max(body.y + 1.0) - body.y;
     }
-    (body, ctl)
+    (body, ctl, info)
+}
+/// The controls' lower row: ▶ at its start, the speaker and the volume at its end.
+fn ctl_row(ctl: Rect) -> Rect {
+    Rect::ltrb(ctl.x, ctl.y + 18.0, ctl.right(), ctl.bottom())
 }
 fn play_btn(ctl: Rect) -> Rect {
-    Rect { w: ctl.h, ..ctl }
+    let r = ctl_row(ctl);
+    Rect { w: r.h, ..r }
 }
-/// The volume bar at the bar's right end, the speaker (mute) button before it.
+fn time_w() -> f32 {
+    text_w("0:00:00 / 0:00:00")
+}
+/// The volume bar: only where the row has room for it after ▶, the time and the speaker (else empty).
 fn vol_track(ctl: Rect) -> Rect {
-    Rect::ltrb((ctl.right() - 64.0).max(ctl.x), ctl.y, ctl.right(), ctl.bottom())
+    let r = ctl_row(ctl);
+    if r.w < 4.0 * r.h + time_w() + 108.0 {
+        return Rect::default();
+    }
+    Rect::ltrb(r.right() - 64.0, r.y, r.right() - 6.0, r.bottom())
 }
+/// Speaker (mute) button, left of the volume bar (at the row's end when that's left out).
 fn mute_btn(ctl: Rect) -> Rect {
-    let x = vol_track(ctl).x - 6.0;
-    Rect::ltrb(x - ctl.h, ctl.y, x, ctl.bottom())
+    let r = ctl_row(ctl);
+    let v = vol_track(ctl);
+    let x = if v.w > 0.0 { v.x - 12.0 } else { r.right() };
+    Rect::ltrb(x - r.h, r.y, x, r.bottom())
 }
-/// The seek bar's clickable box: between ▶ and the time.
+/// The icon toggles, left of the speaker: Loop (videos only) and Autoplay; none when the row has no room.
+fn opt_btns(ctl: Rect, audio: bool) -> Vec<(Opt, Rect)> {
+    let (r, gap) = (ctl_row(ctl), 4.0);
+    let sq = r.h;
+    let opts: &[Opt] = if audio { &[Opt::Autoplay] } else { &[Opt::Loop, Opt::Autoplay] };
+    let mut x = mute_btn(ctl).x - gap - opts.len() as f32 * (sq + gap);
+    if x < play_btn(ctl).right() + gap {
+        return Vec::new();
+    }
+    opts.iter()
+        .map(|&o| {
+            x += sq + gap;
+            (o, Rect::ltrb(x - sq - gap, r.y, x - gap, r.bottom()))
+        })
+        .collect()
+}
+/// The seek bar's clickable box: the controls' top row, the whole width (its knob's half in from each end).
 fn track(ctl: Rect) -> Rect {
-    let tw = text_w("0:00:00 / 0:00:00");
-    Rect::ltrb(ctl.x + ctl.h + 12.0, ctl.y, (mute_btn(ctl).x - tw - 24.0).max(ctl.x), ctl.bottom())
+    Rect::ltrb(ctl.x + 6.0, ctl.y, ctl.right() - 6.0, ctl.y + 16.0)
+}
+/// The bar's toggles and where they are, from the near end, in a panel `w` wide: an icon and its name each, or
+/// only the icon when the pane is too narrow for both names.
+fn bar_btns(w: f32) -> Vec<(Btn, Rect, bool)> {
+    let (left, right, pad) = (GAP, w, 8.0);
+    let (top, bottom) = (6.0, BAR - 6.0);
+    let names = [crate::i18n::t("preview.tab"), crate::i18n::t("preview.details")];
+    let full: Vec<f32> = names.iter().map(|s| 10.0 + 16.0 + 8.0 + 12.0 + text_w(s)).collect();
+    let named = left + pad + full[0] + full[1] + 4.0 <= right - pad;
+    let wd = |k: usize| if named { full[k] } else { bottom - top + 8.0 };
+    let mut v = vec![(Btn::Preview, left + pad, wd(0)), (Btn::Details, left + pad + wd(0) + 4.0, wd(1))];
+    if crate::i18n::rtl() {
+        v.iter_mut().for_each(|(_, x, w)| *x = left + right - *x - *w);
+    }
+    v.into_iter().map(|(k, x, w)| (k, Rect::ltrb(x, top, x + w, bottom), named)).collect()
+}
+/// Where each of the PDF's pages is in the body (before scrolling): the body's width less the scrollbar (times the
+/// zoom), a gap between.
+fn page_rects(body_w: f32, zoom: f32, pages: &[Page]) -> Vec<Rect> {
+    let pw = ((body_w - 14.0) * zoom).floor();
+    let mut y = 0.0;
+    pages
+        .iter()
+        .map(|p| {
+            let r = Rect::new(0.0, y, pw, (pw * p.a).floor());
+            y = r.bottom() + 10.0;
+            r
+        })
+        .collect()
+}
+/// How tall the pages are, with the note after them.
+fn pages_h(body_w: f32, zoom: f32, pages: &[Page], total: u32) -> f32 {
+    let more = if total > load::PDF_MAX { 10.0 + 2.0 * LH } else { 0.0 };
+    page_rects(body_w, zoom, pages).last().map_or(0.0, |r| r.bottom() + more)
+}
+
+// ---- the settings the bar's and the media's toggles keep --------------------------------------------------
+
+fn setting(key: &str) -> Option<String> {
+    state::store().with(|s| s.prefs.rest.get(key).cloned())
+}
+fn set_setting(key: &str, v: String) {
+    if setting_untracked(key).as_deref() != Some(v.as_str()) {
+        state::update_prefs(|p| _ = p.rest.insert(key.to_string(), v));
+        super::save();
+    }
+}
+fn setting_untracked(key: &str) -> Option<String> {
+    untracked(|| setting(key))
+}
+/// The bar's toggles: 1 Preview, 2 Details, 3 both (tracked).
+fn mode() -> u8 {
+    setting("preview_show").and_then(|v| v.parse().ok()).filter(|v| (1..=3).contains(v)).unwrap_or(1)
+}
+/// Videos start again at their end (tracked).
+fn looping() -> bool {
+    setting("preview_loop").as_deref() != Some("0")
+}
+/// Media plays as it's shown (tracked).
+fn autoplay() -> bool {
+    setting("preview_autoplay").as_deref() != Some("0")
 }
 
 impl Pv {
@@ -209,6 +384,17 @@ impl Pv {
             grip: signal(0.0),
             gap_hot: signal(false),
             press: signal(None),
+            props: signal(Rc::new(Vec::new())),
+            rich: signal(None),
+            zoom: signal(1.0),
+            pan: signal((0.0, 0.0)),
+            panning: signal(false),
+            zoom_seq: signal(0),
+            asked: signal(0),
+            pdf: signal(Rc::new(Vec::new())),
+            pdf_total: signal(0),
+            pdf_w: signal(0),
+            pdf_src: signal(HashMap::new()),
         }
     }
 
@@ -221,26 +407,32 @@ impl Pv {
     fn set_body(&self, b: Body) {
         self.shown.update(|s| s.body = b);
     }
+    /// The body, the control bar and the Details' box under the preview, now (tracked).
+    fn lay(&self) -> (Rect, Rect, Option<Rect>) {
+        let (w, h) = self.size.get();
+        let (body, mode) = self.shown.with(|s| (s.body, s.mode));
+        let rows = if mode == 3 && !matches!(body, Body::Props | Body::Note) { self.props.with(|p| p.len()) } else { 0 };
+        rects(w, h, body == Body::Media, rows)
+    }
     /// The body and control bar now (tracked).
     fn rects(&self) -> (Rect, Rect) {
-        let (w, h) = self.size.get();
-        rects(w, h, self.body() == Body::Media)
+        let (b, c, _) = self.lay();
+        (b, c)
     }
     fn rects_untracked(&self) -> (Rect, Rect) {
         untracked(|| self.rects())
     }
-    /// The text's or rows' line (a wheel notch is three).
+    /// The text's, rows' or pages' line (a wheel notch is three).
     fn line(&self) -> f32 {
-        if self.shown.with_untracked(|s| s.body) == Body::Dir {
-            ROW_H
-        } else {
-            LINE
+        match self.shown.with_untracked(|s| s.body) {
+            Body::Dir => ROW_H,
+            Body::Pages => 40.0,
+            _ => LINE,
         }
     }
     fn max_scroll(&self) -> f32 {
         let (body, _) = self.rects_untracked();
-        let dir = self.shown.with_untracked(|s| s.body) == Body::Dir;
-        let slack = if dir { 0.0 } else { LINE };
+        let slack = if self.shown.with_untracked(|s| s.body) == Body::Text { LINE } else { 0.0 };
         (self.text_h.get_untracked() - body.h + slack).max(0.0)
     }
     fn scroll_to(&self, y: f32) {
@@ -253,11 +445,11 @@ impl Pv {
     fn thumb(&self) -> Option<(f32, f32)> {
         let (body, _) = self.rects();
         let th = self.text_h.get();
-        if !matches!(self.body(), Body::Text | Body::Dir) || th <= body.h {
+        if !matches!(self.body(), Body::Text | Body::Dir | Body::Pages) || th <= body.h {
             return None;
         }
         let len = (body.h * body.h / th).max(24.0);
-        let slack = if self.body() == Body::Dir { 0.0 } else { LINE };
+        let slack = if self.body() == Body::Text { LINE } else { 0.0 };
         let max = (th - body.h + slack).max(1.0);
         Some((body.y + (body.h - len) * self.scroll.get() / max, len))
     }
@@ -275,6 +467,17 @@ impl Pv {
         self.text_h.set(0.0);
         self.scroll.set(0.0);
         self.gif.set(None);
+        self.props.set(Rc::new(Vec::new()));
+        self.rich.set(None);
+        self.zoom.set(1.0);
+        self.pan.set((0.0, 0.0));
+        self.panning.set(false);
+        self.asked.set(0);
+        self.pdf.set(Rc::new(Vec::new()));
+        self.pdf_total.set(0);
+        self.pdf_w.set(0);
+        self.pdf_src.set(HashMap::new());
+        self.stop_pdf(); // a PDF still being drawn stops
         self.media.update(|m| {
             m.t = nat::Times::default();
             m.drag = None;
@@ -287,25 +490,26 @@ impl Pv {
         });
     }
 
-    /// Show `t` (`show`): nothing changes when it's already shown.
-    fn show(&self, t: Target) {
-        if t.key() == self.shown.with_untracked(|s| s.key.clone()) {
+    /// Show `t` with the bar's toggles at `mode` (`show`): nothing changes when it's already shown so.
+    fn show(&self, t: Target, mode: u8) {
+        if self.shown.with_untracked(|s| s.key == t.key() && s.mode == mode) {
             return;
         }
         self.clear();
         let seq = self.seq.get_untracked();
         match t {
-            Target::Note(m) => self.shown.set(Shown { key: m.to_string(), body: Body::Note, msg: m, ..Default::default() }),
+            Target::Note(m) => self.shown.set(Shown { key: m.to_string(), body: Body::Note, msg: m, mode, ..Default::default() }),
             Target::File { path, name, detail } => {
-                self.shown.set(Shown { key: path.clone(), title: name, detail, body: Body::Note, ..Default::default() });
+                self.shown.set(Shown { key: path.clone(), title: name, detail, body: Body::Note, mode, ..Default::default() });
                 let pv = *self;
-                spawn(async move { pv.open(seq, path).await });
+                spawn(async move { pv.open(seq, path, mode).await });
             }
         }
     }
 
     /// A text page (a file, a folder's or an archive's contents).
     fn set_text(&self, s: String, cut: bool) {
+        self.rich.set(None);
         self.text.set(Rc::new(expand_tabs(&s)));
         self.scroll.set(0.0);
         self.shown.update(|x| {
@@ -323,11 +527,22 @@ impl Pv {
         self.fetch(seq, path, size);
     }
 
-    /// The shell's picture of `path` at `size` px, for the box (`got_pic`).
+    /// A text in another font (Markdown's, a font file's own): `text` and how its parts look.
+    fn set_rich(&self, family: &str, size: f32, text: &str, spans: &[(u32, u32, load::Span)]) {
+        self.rich.set(Some(Rc::new(Rich { family: family.to_string(), size, runs: load::runs(text, spans) })));
+        self.text.set(Rc::new(String::new()));
+        self.scroll.set(0.0);
+        self.shown.update(|x| {
+            x.cut = false;
+            x.body = Body::Text;
+        });
+    }
+
+    /// The shell's picture of `path` at `size` px (an SVG's drawn here), for the box (`got_pic`).
     fn fetch(&self, seq: u64, path: String, size: i32) {
         let pv = *self;
         spawn(async move {
-            let png = img::shell_thumb(path, size, false).await.flatten();
+            let png = img::picture_thumb(path, size).await.flatten();
             if !pv.live(seq) || !matches!(pv.shown.with_untracked(|s| s.body), Body::Picture | Body::Media) {
                 return;
             }
@@ -337,13 +552,35 @@ impl Pv {
                     s.msg = "No preview";
                 });
             }
-            pv.png.set(png.map(std::sync::Arc::new));
-            pv.pic.set(None);
+            pv.png.set(png.map(std::sync::Arc::new)); // decoded for the box by the effect in `preview`
         });
     }
 
-    /// Pick how to show `path` (`open`).
-    async fn open(self, seq: u64, path: String) {
+    /// The picture again, `size` px, for a zoom: it replaces the one shown once it's there.
+    fn refetch(&self, size: i32) {
+        let (pv, seq, path) = (*self, self.seq.get_untracked(), self.shown.with_untracked(|s| s.key.clone()));
+        spawn(async move {
+            let png = img::picture_thumb(path, size).await.flatten();
+            if let (true, Some(png)) = (pv.live(seq) && pv.body() == Body::Picture, png) {
+                pv.png.set(Some(std::sync::Arc::new(png)));
+            }
+        });
+    }
+
+    /// Pick how to show `path` (`open`), with the bar's toggles at `mode`: the Details first (they take the foot of
+    /// the pane), then the preview.
+    async fn open(self, seq: u64, path: String, mode: u8) {
+        if mode & 2 != 0 {
+            let p = path.clone();
+            let props = run_on_main_thread(move || nat::details(&p)).await.unwrap_or_default();
+            if !self.live(seq) {
+                return;
+            }
+            self.props.set(Rc::new(props));
+        }
+        if mode & 1 == 0 {
+            return self.set_body(Body::Props);
+        }
         let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let (body, _) = self.rects_untracked();
         let ratio = untracked(pixel_ratio);
@@ -410,7 +647,8 @@ impl Pv {
                 s.body = Body::Media;
             });
             let (win, p, m) = (self.win, path.clone(), self.media.get_untracked());
-            let ok = run_on_main_thread(move || nat::play(win, &p, audio, m.vol, m.muted)).await.unwrap_or(false);
+            let (lp, ap) = untracked(|| (looping(), autoplay()));
+            let ok = run_on_main_thread(move || nat::play(win, &p, audio, m.vol, m.muted, lp, ap)).await.unwrap_or(false);
             if !self.live(seq) {
                 return;
             }
@@ -424,8 +662,47 @@ impl Pv {
             }
             return;
         }
-        if load::IMAGES.contains(&e) {
+        if load::IMAGES.contains(&e) || e == "svg" || e == "svgz" {
+            self.asked.set(fetch);
             return self.picture(seq, path, fetch, "");
+        }
+        if e == "pdf" {
+            self.set_body(Body::Pages);
+            self.text_h.set(0.0);
+            let w = ((body.w - 14.0) * ratio).clamp(200.0, 1600.0) as u32;
+            self.pdf_w.set(w);
+            return self.draw_pages(seq, path, w, 0);
+        }
+        if matches!(e, "md" | "markdown" | "mdown" | "mkd") {
+            let p = path.clone();
+            if let Some((t, _)) = blocking(move || load::load_text(&p, true)).await.ok().flatten() {
+                if self.live(seq) {
+                    let (text, spans) = load::markdown(&t);
+                    self.set_rich("Segoe UI", 14.0, &text, &spans); // the pane's reading font, a little larger
+                }
+                return;
+            }
+        }
+        if matches!(e, "ttf" | "otf" | "ttc") {
+            // the font file's own family (registered with the text engine from the file, not installed)
+            // (once per file: a family registered stays)
+            let mut family = FONTS.with(|f| f.borrow().get(&path).cloned());
+            if family.is_none() {
+                let p = path.clone();
+                if let Some(data) = blocking(move || std::fs::read(p).ok().filter(|d| d.len() < 64 << 20)).await.ok().flatten() {
+                    family = register_font(data).await.ok().filter(|f| !f.is_empty());
+                    if let Some(f) = &family {
+                        FONTS.with(|m| m.borrow_mut().insert(path.clone(), f.clone()));
+                    }
+                }
+            }
+            if !self.live(seq) {
+                return;
+            }
+            if let Some(family) = family {
+                let (text, spans) = load::font_sample(&family);
+                return self.set_rich(&family, 16.0, &text, &spans);
+            }
         }
         if load::ARCHIVES.contains(&e) {
             let (p, x) = (path.clone(), ext.clone());
@@ -478,6 +755,179 @@ impl Pv {
         }
     }
 
+    /// The PDF thread drawing this window's pages stops.
+    fn stop_pdf(&self) {
+        if let Some(f) = PDF_STOP.with(|m| m.borrow_mut().remove(&self.win)) {
+            f.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Draw the PDF's pages `width` px wide on a thread of their own, from page `first` on, each taken in as it comes.
+    fn draw_pages(&self, seq: u64, path: String, width: u32, first: u32) {
+        self.stop_pdf();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        PDF_STOP.with(|m| m.borrow_mut().insert(self.win, stop.clone()));
+        let rx = load::pdf_pages(path, width, first, stop.clone());
+        let pv = *self;
+        spawn(async move {
+            loop {
+                timer(Duration::from_millis(30)).await;
+                if !pv.live(seq) || stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                loop {
+                    match rx.try_recv() {
+                        Ok(p) => pv.got_page(p),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(_) => return, // all drawn
+                    }
+                }
+            }
+        });
+    }
+
+    fn got_page(&self, (n, i, png): load::Page) {
+        if self.body() != Body::Pages {
+            return;
+        }
+        if n == 0 {
+            self.stop_pdf();
+            return self.shown.update(|s| {
+                s.body = Body::Note;
+                s.msg = "Can't preview this PDF";
+            });
+        }
+        let a = load::page_aspect(png.as_deref());
+        if self.pdf_total.get_untracked() != n {
+            self.pdf_total.set(n);
+        }
+        self.pdf.update(|v| {
+            let v = Rc::make_mut(v);
+            if v.len() <= i {
+                v.resize(i + 1, Page { a: 1.414, png: None, ver: 0 });
+            }
+            let ver = v[i].ver + 1;
+            v[i] = Page { a, png: png.map(std::sync::Arc::new), ver };
+        });
+        self.clamp_pan();
+    }
+
+    /// A picture (not a fallback icon) or a PDF: Ctrl+wheel and a double-click zoom it, a drag moves it.
+    fn zoomable(&self) -> bool {
+        match self.body() {
+            Body::Pages => true,
+            Body::Picture => self.pic.with_untracked(|p| p.is_some()) && self.shown.with_untracked(|s| s.note.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// The picture's size in the body (never past its own), before any zoom.
+    fn pic_fit(&self, body: Rect) -> Option<(f32, f32)> {
+        let ratio = untracked(pixel_ratio).max(0.01);
+        let (pw, ph) = self.pic.with_untracked(|p| p.as_ref().map(|p| (p.w as f32 / ratio, p.h as f32 / ratio)))?;
+        let k = (body.w / pw.max(1.0)).min(body.h / ph.max(1.0)).min(1.0);
+        Some((pw * k, ph * k))
+    }
+
+    /// Ctrl+wheel, `notches` up: zoom in or out (1–8×) about (`x`, `y`) in the body.
+    fn zoom_at(&self, notches: f32, x: f32, y: f32) {
+        if self.zoomable() {
+            let z = self.zoom.get_untracked();
+            self.zoom_to((z * 1.25f32.powf(notches)).clamp(1.0, 8.0), x, y);
+        }
+    }
+    fn zoom_to(&self, z: f32, x: f32, y: f32) {
+        let (body, _) = self.rects_untracked();
+        let z0 = self.zoom.get_untracked();
+        let k = z / z0;
+        let (px0, py0) = self.pan.get_untracked();
+        if self.body() == Body::Pages {
+            self.pan.set(((px0 + x) * k - x, 0.0));
+            self.scroll.set((self.scroll.get_untracked() + y) * k - y);
+        } else {
+            let (cx, cy) = (x - body.w / 2.0, y - body.h / 2.0);
+            self.pan.set(((px0 - cx) * k + cx, (py0 - cy) * k + cy));
+        }
+        self.zoom.set(z);
+        self.clamp_pan();
+        // settled: drawn again sharp, at the new size
+        self.zoom_seq.update(|s| *s += 1);
+        let (pv, n) = (*self, self.zoom_seq.get_untracked());
+        spawn(async move {
+            timer(Duration::from_millis(250)).await;
+            if pv.zoom_seq.get_untracked() == n {
+                pv.zoom_settled();
+            }
+        });
+    }
+
+    /// Keep what's zoomed covering the box (centred where it's smaller); a PDF's pages: their height for the
+    /// scrollbar, the scroll within it.
+    fn clamp_pan(&self) {
+        let (body, _) = self.rects_untracked();
+        let z = self.zoom.get_untracked();
+        let (x, y) = self.pan.get_untracked();
+        let pan = if self.body() == Body::Pages {
+            let h = self.pdf.with_untracked(|p| pages_h(body.w, z, p, self.pdf_total.get_untracked()));
+            if self.text_h.get_untracked() != h {
+                self.text_h.set(h);
+            }
+            let pw = ((body.w - 14.0) * z).floor() + 14.0;
+            self.scroll_to(self.scroll.get_untracked());
+            (x.clamp(0.0, (pw - body.w).max(0.0)), 0.0)
+        } else if let Some((fw, fh)) = self.pic_fit(body) {
+            let (mx, my) = (((fw * z - body.w) / 2.0).max(0.0), ((fh * z - body.h) / 2.0).max(0.0));
+            (x.clamp(-mx, mx), y.clamp(-my, my))
+        } else {
+            (0.0, 0.0)
+        };
+        if pan != (x, y) {
+            self.pan.set(pan);
+        }
+    }
+
+    /// The zoom settled: a picture fetched bigger, a PDF's pages drawn again at their new width (the one on screen
+    /// first), so neither is a blur of the fitted one.
+    fn zoom_settled(&self) {
+        let (body, _) = self.rects_untracked();
+        let (z, ratio) = (self.zoom.get_untracked(), untracked(pixel_ratio));
+        match self.body() {
+            Body::Picture => {
+                let want = (body.w.max(body.h) * ratio * z) as i32;
+                let asked = self.asked.get_untracked();
+                if want > asked && asked < 2560 {
+                    self.asked.set(want.min(2560));
+                    self.refetch(want.min(2560));
+                }
+            }
+            Body::Pages => {
+                let w = ((body.w - 14.0) * z * ratio).clamp(200.0, 2400.0) as u32;
+                let have = self.pdf_w.get_untracked();
+                if w > have + have / 8 {
+                    self.pdf_w.set(w);
+                    let off = self.scroll.get_untracked().round();
+                    let first = self.pdf.with_untracked(|p| page_rects(body.w, z, p).iter().position(|r| r.bottom() - off > 0.0)).unwrap_or(0);
+                    let path = self.shown.with_untracked(|s| s.key.clone());
+                    self.draw_pages(self.seq.get_untracked(), path, w, first as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The Loop or Autoplay toggle flipped (kept in the settings): Loop now, for the video playing in every window;
+    /// Autoplay from the next file on.
+    fn flip(&self, o: Opt) {
+        if o == Opt::Loop {
+            let on = !untracked(looping);
+            set_setting("preview_loop", (on as u8).to_string());
+            let wins: Vec<WinId> = PVS.with(|m| m.borrow().keys().copied().collect());
+            let _ = run_on_main_thread(move || wins.into_iter().for_each(|w| nat::set_loop(w, on)));
+        } else {
+            set_setting("preview_autoplay", (!untracked(autoplay) as u8).to_string());
+        }
+    }
+
     /// Every 250 ms while media is open: move the time along; give up on files Media Foundation can't open.
     fn tick_media(&self, seq: u64) {
         let pv = *self;
@@ -497,7 +947,8 @@ impl Pv {
             return false;
         }
         let win = self.win;
-        let t = run_on_main_thread(move || nat::tick(win)).await.ok().flatten();
+        let lp = untracked(looping);
+        let t = run_on_main_thread(move || nat::tick(win, lp)).await.ok().flatten();
         if !self.live(seq) {
             return false;
         }
@@ -782,7 +1233,8 @@ pub(crate) fn preview(win: WinId) -> impl IntoElement {
 
     // hidden: playback stops and the file is let go; shown: what is selected, once the selection settles
     // (arrowing through a list opens nothing on the way)
-    let target = computed(move || if shown_on.get() { Some(pv_target(win)) } else { None });
+    // (and the bar's toggles: flipped, the item is shown again, the new way, at once)
+    let target = computed(move || if shown_on.get() { Some((pv_target(win), mode())) } else { None });
     effect(move || {
         let t = target.get();
         untracked(move || match t {
@@ -791,39 +1243,81 @@ pub(crate) fn preview(win: WinId) -> impl IntoElement {
                     pv.clear();
                 }
             }
-            Some(t) => {
-                if t.key() == pv.shown.with_untracked(|s| s.key.clone()) {
+            Some((t, m)) => {
+                let (same, mode_only) = pv.shown.with_untracked(|s| (s.key == t.key() && s.mode == m, s.key == t.key()));
+                if same {
                     return;
+                }
+                if mode_only {
+                    return pv.show(t, m);
                 }
                 spawn(async move {
                     timer(Duration::from_millis(120)).await;
-                    if target.get_untracked().as_ref() == Some(&t) {
-                        pv.show(t);
+                    if target.get_untracked().as_ref() == Some(&(t.clone(), m)) {
+                        pv.show(t, m);
                     }
                 });
             }
         });
     });
 
-    // the picture decoded for the box (after a resize, again; not while the divider is dragged)
+    // the picture decoded for the box (after a resize, again; not while the divider is dragged); zoomed in, the
+    // whole picture (a bigger one is fetched once the zoom settles)
     effect(move || {
         let Some(png) = pv.png.get() else { return };
         let (body, _) = pv.rects();
         let live = pv.live.with(|l| l.is_some());
-        let size = ((body.w.max(body.h)) * pixel_ratio()).round() as i32;
-        let have = pv.pic.with_untracked(|p| p.as_ref().map(|p| p.size));
-        if have == Some(size) || (have.is_some() && live) {
+        let size = if pv.zoom.get() > 1.0 { i32::MAX } else { ((body.w.max(body.h)) * pixel_ratio()).round() as i32 };
+        let from = std::sync::Arc::as_ptr(&png) as usize;
+        let have = pv.pic.with_untracked(|p| p.as_ref().map(|p| (p.size, p.from)));
+        if have == Some((size, from)) || (have.is_some_and(|h| h.1 == from) && live) {
             return;
         }
         let seq = pv.seq.get_untracked();
         spawn(async move {
             let got = blocking(move || img::png_rgba(&png, size)).await.ok().flatten();
-            if pv.live(seq) {
+            if pv.live(seq) && pv.png.with_untracked(|p| p.as_ref().map(|p| std::sync::Arc::as_ptr(p) as usize)) == Some(from) {
                 if let Some((px, w, h)) = got {
-                    pv.pic.set(Some(Pic { src: ImageSrc::rgba(w, h, px), w, h, size }));
+                    pv.pic.set(Some(Pic { src: ImageSrc::rgba(w, h, px), w, h, size, from }));
+                    pv.clamp_pan();
                 }
             }
         });
+    });
+
+    // a PDF's pages on screen decoded (whole: a page is drawn at the width it's shown, zooming draws it again), the
+    // rest let go
+    effect(move || {
+        if pv.body() != Body::Pages {
+            return;
+        }
+        let (body, _) = pv.rects();
+        let (off, z) = (pv.scroll.get().round(), pv.zoom.get());
+        let pages = pv.pdf.get();
+        let rs = page_rects(body.w, z, &pages);
+        let seen: Vec<usize> = (0..rs.len()).filter(|&i| rs[i].bottom() - off > 0.0 && rs[i].y - off < body.h).collect();
+        let gone: Vec<usize> = pv.pdf_src.with_untracked(|m| m.keys().copied().filter(|i| !seen.contains(i)).collect());
+        if !gone.is_empty() {
+            pv.pdf_src.update(|m| gone.iter().for_each(|i| _ = m.remove(i)));
+        }
+        let seq = pv.seq.get_untracked();
+        for i in seen {
+            let Some(png) = pages[i].png.clone() else { continue };
+            let ver = pages[i].ver;
+            if pv.pdf_src.with_untracked(|m| m.get(&i).is_some_and(|s| s.1 == ver)) || !PAGE_ASKED.with(|a| a.borrow_mut().insert((win, i, ver))) {
+                continue;
+            }
+            spawn(async move {
+                let got = blocking(move || img::png_rgba(&png, i32::MAX)).await.ok().flatten();
+                PAGE_ASKED.with(|a| a.borrow_mut().remove(&(win, i, ver)));
+                if !pv.live(seq) || pv.pdf.with_untracked(|p| p.get(i).map(|p| p.ver)) != Some(ver) {
+                    return;
+                }
+                if let Some((px, w, h)) = got {
+                    pv.pdf_src.update(|m| _ = m.insert(i, (ImageSrc::rgba(w, h, px), ver)));
+                }
+            });
+        }
     });
 
     // the icons of the folder rows on screen (once per kind)
@@ -885,19 +1379,25 @@ pub(crate) fn preview(win: WinId) -> impl IntoElement {
             if pv.size.get_untracked() != size {
                 pv.size.set(size);
             }
+            pv.clamp_pan();
             let y = pv.scroll.get_untracked();
             pv.scroll_to(y);
         })
         .on_wheel(move |e: &WheelEvent| {
             pv.stop_auto();
-            if !matches!(pv.shown.with_untracked(|s| s.body), Body::Text | Body::Dir) {
-                return;
-            }
             // three lines a notch (`wheel`); NSH's lines are already the system's lines per notch
             let notches = match e.delta {
                 WheelDelta::Lines(p) => p.y / wheel_lines(),
                 WheelDelta::Points(p) => p.y.0 / (16.0 * wheel_lines()),
             };
+            if e.modifiers.ctrl {
+                // zoom about the pointer
+                let (body, _) = pv.rects_untracked();
+                return pv.zoom_at(-notches, e.position.x.0 - body.x, e.position.y.0 - body.y);
+            }
+            if !matches!(pv.shown.with_untracked(|s| s.body), Body::Text | Body::Dir | Body::Pages) {
+                return;
+            }
             pv.scroll_to(pv.scroll.get_untracked() + notches * 3.0 * pv.line());
         })
         .on_mouse_move(move |e: &MouseEvent| {
@@ -923,21 +1423,47 @@ pub(crate) fn preview(win: WinId) -> impl IntoElement {
     // a hairline along its left (the divider strip is the panel's own)
     let hairline = view().absolute().left(px(0.0)).top(px(0.0)).bottom(px(0.0)).w(px(1.0)).bg(c(|t| t.line));
 
+    // the name and the size / type line, unless the media controls had to come up over them
+    let named = move || {
+        let c = ctl_r();
+        c.h == 0.0 || c.y >= BAR + 12.0 + 2.0 * LH
+    };
     let title = label(move || SharedString::from(pv.shown.with(|s| s.title.clone())))
         .absolute()
         .left(move || px(body_r().x))
-        .top(px(PAD))
+        .top(px(BAR + 12.0))
         .w(move || px(body_r().w))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(c(|t| t.text));
+        .text_color(c(|t| t.text))
+        .opacity(move || if named() { 1.0_f32 } else { 0.0 });
     let detail = label(move || {
-        SharedString::from(pv.shown.with(|s| if s.cut { format!("{} · first {} KB shown", s.detail, load::TEXT_MAX / 1024) } else { s.detail.clone() }))
+        SharedString::from(pv.shown.with(|s| if s.cut { format!("{} - first {} KB shown", s.detail, load::TEXT_MAX / 1024) } else { s.detail.clone() }))
     })
     .absolute()
     .left(move || px(body_r().x))
-    .top(px(PAD + LH))
+    .top(px(BAR + 12.0 + LH))
     .w(move || px(body_r().w))
-    .text_color(c(|t| t.muted));
+    .text_color(c(|t| t.muted))
+    .opacity(move || if named() { 1.0_f32 } else { 0.0 });
+
+    // both toggles on: the details under the preview, a hairline between
+    let info_r = move || pv.lay().2.filter(|_| pv.body() != Body::Props);
+    let info = view()
+        .absolute()
+        .left(move || px(info_r().map_or(0.0, |r| r.x)))
+        .top(move || px(info_r().map_or(0.0, |r| r.y)))
+        .w(move || px(info_r().map_or(0.0, |r| r.w)))
+        .h(move || px(info_r().map_or(0.0, |r| r.h)))
+        .overflow_hidden()
+        .child(dynamic(move || info_r().is_some().then(|| props_list(pv, move || info_r().map_or(0.0, |r| r.w)))));
+    let info_line = view()
+        .absolute()
+        .left(px(GAP + 12.0))
+        .right(px(12.0))
+        .top(move || px(info_r().map_or(0.0, |r| r.y - 8.0)))
+        .h(px(1.0))
+        .bg(c(|t| t.line))
+        .opacity(move || if info_r().is_some() { 1.0_f32 } else { 0.0 });
 
     // the body, clipped to its box
     let body = view()
@@ -954,12 +1480,15 @@ pub(crate) fn preview(win: WinId) -> impl IntoElement {
             Body::Picture | Body::Media => picture_body(pv).into_element(),
             Body::Anim => anim_body(pv).into_element(),
             Body::Handler => view().into_element(),
+            Body::Props => props_list(pv, move || body_r().w).into_element(),
+            Body::Pages => pages_body(pv).into_element(),
         }));
 
     // the window a preview handler or a video shows in: at the body while one does
+    // (a video too short to see is hidden: the controls keep their room)
     let hosted = move || {
         let s = pv.shown.with(|s| (s.body, s.audio));
-        s.0 == Body::Handler || (s.0 == Body::Media && !s.1)
+        s.0 == Body::Handler || (s.0 == Body::Media && !s.1 && body_r().h >= 16.0)
     };
     let host = nsh_core::element::native(nat::NAME)
         .prop("win", serde_json::json!(win))
@@ -1062,9 +1591,12 @@ pub(crate) fn preview(win: WinId) -> impl IntoElement {
 
     panel
         .child(hairline)
+        .child(top_bar(pv))
         .child(title)
         .child(detail)
         .child(body)
+        .child(info_line)
+        .child(info)
         .child(host)
         .child(dynamic(move || (kind.get() == Body::Media).then(|| controls(pv, ctl_r))))
         .child(strip)
@@ -1084,8 +1616,66 @@ fn note_body(pv: Pv) -> impl IntoElement {
         .text_color(c(|t| t.muted))
 }
 
-/// `Body::Text`: the page in Consolas, wrapped to the box (kept while the divider is dragged), scrolled.
+/// `Body::Text`: the page in Consolas (or formatted, in its own font), wrapped to the box (kept while the divider is
+/// dragged), scrolled.
 fn text_body(pv: Pv) -> impl IntoElement {
+    dynamic(move || match pv.rich.get() {
+        None => plain_text(pv).into_element(),
+        Some(r) => rich_text(pv, &r).into_element(),
+    })
+}
+
+/// A formatted text (Markdown, a font's sample): its runs as spans, each looking its way (`text_layout`'s ranges).
+fn rich_text(pv: Pv, r: &Rich) -> impl IntoElement {
+    let tw = move || pv.live.get().unwrap_or_else(|| pv.rects().0.w);
+    let base = r.size;
+    let spans: Vec<Text> = r
+        .runs
+        .iter()
+        .map(|(s, l)| {
+            let mut t = text(SharedString::from(s.clone()));
+            if l.code {
+                t = t.font_family("Consolas").text_size(px(base * 0.9));
+            }
+            if l.bold {
+                t = t.font_weight(FontWeight::BOLD);
+            }
+            if l.italic {
+                t = t.italic();
+            }
+            if l.strike {
+                t = t.line_through();
+            }
+            if l.link {
+                t = t.underline();
+            }
+            if l.heading > 0 {
+                let h = (l.heading as usize).clamp(1, 6);
+                t = t.font_weight(if h <= 2 { FontWeight::BOLD } else { FontWeight::SEMIBOLD }).text_size(px(base * [1.75, 1.45, 1.2, 1.05, 1.0, 0.95][h - 1]));
+            }
+            if let Some(size) = l.size {
+                t = t.text_size(px(size));
+            }
+            t
+        })
+        .collect();
+    text("")
+        .font_family(SharedString::from(r.family.clone()))
+        .text_size(px(base))
+        .text_color(c(|t| t.text))
+        .children(spans)
+        .absolute()
+        .left(px(0.0))
+        .top(move || px(-pv.scroll.get().round()))
+        .w(move || px(tw()))
+        .on_layout(move |b: &Bounds<Points>| {
+            if pv.text_h.get_untracked() != b.size.height.0 {
+                pv.text_h.set(b.size.height.0);
+            }
+        })
+}
+
+fn plain_text(pv: Pv) -> impl IntoElement {
     let tw = move || pv.live.get().unwrap_or_else(|| pv.rects().0.w);
     text(move || SharedString::from(pv.text.with(|t| t.as_str().to_owned())))
         .font_family("Consolas")
@@ -1193,7 +1783,7 @@ fn contain(bx: Rect, pw: f32, ph: f32) -> Rect {
 }
 
 /// `Body::Picture` / `Body::Media`: the picture (for audio: the album art, else the file's icon), contained and
-/// centred, and a note under it.
+/// centred (zoomed and moved about: `zoom`, `pan`), and a note under it.
 fn picture_body(pv: Pv) -> impl IntoElement {
     let note = move || pv.shown.with(|s| s.note);
     let bx = move || {
@@ -1204,11 +1794,18 @@ fn picture_body(pv: Pv) -> impl IntoElement {
         let ratio = pixel_ratio().max(0.01);
         pv.pic.with(|p| p.as_ref().map(|p| (p.w as f32 / ratio, p.h as f32 / ratio))).map(|(w, h)| {
             // dragging the divider: the picture decoded before stretches with the box
-            contain(bx(), w, h)
+            let (z, (dx, dy)) = (pv.zoom.get(), pv.pan.get());
+            if z <= 1.0 && (dx, dy) == (0.0, 0.0) {
+                return contain(bx(), w, h);
+            }
+            let b = bx();
+            let k = (b.w / w.max(1.0)).min(b.h / h.max(1.0)).min(1.0);
+            let (dw, dh) = ((w * k * z).round(), (h * k * z).round());
+            Rect::new(((b.w - dw) / 2.0).floor() + dx.round(), ((b.h - dh) / 2.0).floor() + dy.round(), dw, dh)
         })
     };
     let shows = move || pv.shown.with(|s| s.body == Body::Picture || s.audio);
-    view()
+    pannable(view(), pv)
         .absolute()
         .inset(px(0.0))
         .child(dynamic(move || {
@@ -1232,6 +1829,223 @@ fn picture_body(pv: Pv) -> impl IntoElement {
         )
 }
 
+/// What's zoomed (or a PDF's pages) moved about with a drag, a double-click zooming in to 2.5× about the pointer or
+/// back to fitting (`WM_LBUTTONDBLCLK`); the cursor says it can be moved while it's zoomed.
+fn pannable(v: View, pv: Pv) -> View {
+    let from = signal((0.0f32, 0.0f32));
+    let last = signal(None::<(Instant, f32, f32)>);
+    let end = move || {
+        if pv.panning.get_untracked() {
+            pv.panning.set(false);
+        }
+    };
+    v.cursor(move || if pv.panning.get() || pv.zoom.get() > 1.0 { Cursor::Move } else { Cursor::Auto })
+        .claim_touches(TouchClaim::on_start().ask(move |r: &ClaimRequest| {
+            if pv.zoomable() {
+                r.claim();
+            }
+        }))
+        .keep_touches(true)
+        .on_responder_grant(move |e: &ResponderEvent| {
+            pv.stop_auto();
+            let (x, y) = (e.location.x.0, e.location.y.0);
+            // SAFETY: reads a system setting.
+            let dbl = Duration::from_millis(unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+            let again = last.get_untracked().is_some_and(|(t, lx, ly)| t.elapsed() <= dbl && (x - lx).abs() <= 4.0 && (y - ly).abs() <= 4.0);
+            let z = pv.zoom.get_untracked();
+            if again {
+                last.set(None);
+                if z > 1.0 || pv.body() == Body::Picture {
+                    pv.zoom_to(if z > 1.0 { 1.0 } else { 2.5 }, x, y);
+                    return;
+                }
+            } else {
+                last.set(Some((Instant::now(), x, y)));
+            }
+            if z > 1.0 || pv.body() == Body::Pages {
+                let (px0, py0) = pv.pan.get_untracked();
+                from.set((px0, if pv.body() == Body::Pages { pv.scroll.get_untracked() } else { py0 }));
+                pv.panning.set(true);
+            }
+        })
+        .on_responder_move(move |e: &ResponderEvent| {
+            if !pv.panning.get_untracked() {
+                return;
+            }
+            let (a, b) = from.get_untracked();
+            let (dx, dy) = (e.gesture.delta.x.0, e.gesture.delta.y.0);
+            if pv.body() == Body::Pages {
+                pv.pan.set((a - dx, 0.0));
+                pv.scroll.set(b - dy);
+            } else {
+                pv.pan.set((a + dx, b + dy));
+            }
+            pv.clamp_pan();
+        })
+        .on_responder_release(move |_: &ResponderEvent| end())
+        .on_responder_terminate(move |_: &ResponderEvent| end())
+}
+
+/// `Body::Pages`: the PDF's pages one under another, white until drawn, a hairline round each; a note after the
+/// last when only the first `PDF_MAX` are drawn.
+fn pages_body(pv: Pv) -> impl IntoElement {
+    let rs = move || {
+        let b = pv.rects().0;
+        pv.pdf.with(|p| page_rects(b.w, pv.zoom.get(), p))
+    };
+    let n = computed(move || pv.pdf.with(|p| p.len()));
+    let note = move || {
+        let total = pv.pdf_total.get();
+        if n.get() == 0 {
+            "…".to_string()
+        } else if total > load::PDF_MAX {
+            format!("First {} of {total} pages shown", load::PDF_MAX)
+        } else {
+            String::new()
+        }
+    };
+    let note_r = move || match rs().last() {
+        None => {
+            let b = pv.rects().0;
+            Rect::new(0.0, ((b.h - LH) / 2.0).floor(), b.w, LH)
+        }
+        Some(r) => Rect::new(-pv.pan.get().0.round(), r.bottom() - pv.scroll.get().round() + 10.0, r.w, LH),
+    };
+    pannable(view(), pv)
+        .absolute()
+        .inset(px(0.0))
+        .child(dynamic(move || {
+            let mut v = view().absolute().inset(px(0.0)).pointer_events(PointerEvents::None);
+            for i in 0..n.get() {
+                let r = move || rs().get(i).copied().unwrap_or_default();
+                let src = computed(move || pv.pdf_src.with(|m| m.get(&i).map(|s| s.0.clone())));
+                let page = view()
+                    .absolute()
+                    .left(move || px(r().x - pv.pan.get().0.round()))
+                    .top(move || px(r().y - pv.scroll.get().round()))
+                    .w(move || px(r().w))
+                    .h(move || px(r().h))
+                    .bg(hex(0xffffff)) // still being drawn (or couldn't be)
+                    .child(dynamic(move || src.get().map(|s| image(s).absolute().inset(px(0.0)))))
+                    .child(view().absolute().inset(px(0.0)).border(px(1.0)).border_color(c(|t| t.line)));
+                v = v.child(page);
+            }
+            v
+        }))
+        .child(
+            label(move || SharedString::from(note()))
+                .absolute()
+                .left(move || px(note_r().x))
+                .top(move || px(note_r().y))
+                .w(move || px(note_r().w))
+                .text_center()
+                .text_color(c(|t| t.muted))
+                .pointer_events(PointerEvents::None),
+        )
+}
+
+/// The Details: each name in a column as wide as the widest (up to 40% of `w`), its value beside it, wrapped.
+fn props_list(pv: Pv, w: impl Fn() -> f32 + Copy + 'static) -> impl IntoElement {
+    let widest = computed(move || pv.props.with(|p| p.iter().map(|(n, _)| text_w(n)).fold(0.0, f32::max)));
+    let nw = move || widest.get().min((w() * 2.0 / 5.0).floor());
+    dynamic(move || {
+        let rtl = crate::i18n::rtl();
+        let rows: Vec<View> = pv.props.with(|p| {
+            p.iter()
+                .map(|(n, v)| {
+                    let mut name = label(SharedString::from(n.clone())).flex_none().w(move || px(nw())).text_color(c(|t| t.muted));
+                    if rtl {
+                        name = name.text_right();
+                    }
+                    let row = view().flex_row().items_start().mb(px(8.0));
+                    let row = if rtl { row.flex_row_reverse() } else { row };
+                    row.child(name).child(view().flex_none().w(px(16.0))).child(
+                        text(SharedString::from(v.clone()))
+                            .font_family(super::metrics::FONT)
+                            .text_size(px(12.0))
+                            .line_height(nsh_core::LineHeight::Points(Points(LH)))
+                            .flex_none()
+                            .w(move || px((w() - nw() - 16.0).max(1.0)))
+                            .text_color(c(|t| t.text)),
+                    )
+                })
+                .collect()
+        });
+        view().absolute().left(px(0.0)).top(px(0.0)).right(px(0.0)).flex_col().children(rows)
+    })
+}
+
+/// The bar at the top: the Preview and Details toggles (an eye, an i; their names when there's room), a hairline
+/// under it. A toggle flips the item to be shown again the new way; one stays on.
+fn top_bar(pv: Pv) -> impl IntoElement {
+    let mut v = view()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .right(px(0.0))
+        .h(px(BAR))
+        .child(view().absolute().left(px(GAP)).right(px(0.0)).top(px(BAR - 1.0)).h(px(1.0)).bg(c(|t| t.line)));
+    for k in [Btn::Preview, Btn::Details] {
+        let bit: u8 = if k == Btn::Preview { 1 } else { 2 };
+        let (icon, name) = match k {
+            Btn::Preview => ("\u{E890}", crate::i18n::t("preview.tab")),
+            Btn::Details => ("\u{E946}", crate::i18n::t("preview.details")),
+        };
+        let at = move || bar_btns(pv.size.get().0).into_iter().find(|b| b.0 == k).map_or((Rect::default(), false), |b| (b.1, b.2));
+        let hot = signal(false);
+        let on = move || mode() & bit != 0;
+        let fg = move || hex(if on() { now().text } else { now().muted });
+        let btn = view()
+            .absolute()
+            .left(move || px(at().0.x))
+            .top(move || px(at().0.y))
+            .w(move || px(at().0.w))
+            .h(move || px(at().0.h))
+            .rounded(px(6.0))
+            .bg(move || {
+                let t = now();
+                if on() {
+                    hex(t.sel)
+                } else if hot.get() {
+                    hex(t.row)
+                } else {
+                    hex(t.row).opacity(0.0)
+                }
+            })
+            .on_mouse_enter(move |_: &MouseEvent| hot.set(true))
+            .on_mouse_leave(move |_: &MouseEvent| hot.set(false))
+            .on_press(move |_: &PressEvent| {
+                let n = untracked(mode) ^ bit;
+                if n != 0 {
+                    set_setting("preview_show", n.to_string());
+                }
+            })
+            .child(
+                view()
+                    .absolute()
+                    .left(move || px(if at().1 { 10.0 } else { 0.0 }))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .w(move || px(if at().1 { 16.0 } else { at().0.w }))
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .child(text(icon).font_family("Segoe MDL2 Assets").text_size(px(14.0)).whitespace_nowrap().text_color(fg).pointer_events(PointerEvents::None)),
+            )
+            .child(
+                label(name)
+                    .absolute()
+                    .left(px(10.0 + 16.0 + 8.0))
+                    .top(move || px(((at().0.h - LH) / 2.0).floor()))
+                    .text_color(fg)
+                    .opacity(move || if at().1 { 1.0_f32 } else { 0.0 })
+                    .pointer_events(PointerEvents::None),
+            );
+        v = v.child(btn);
+    }
+    v
+}
+
 /// `Body::Anim`: the GIF's frame on screen, contained and centred.
 fn anim_body(pv: Pv) -> impl IntoElement {
     let at = move || {
@@ -1251,7 +2065,8 @@ fn anim_body(pv: Pv) -> impl IntoElement {
     }))
 }
 
-/// The media bar: ▶ / ❚❚, the seek bar, the time, then the speaker (mute) and the volume.
+/// The media controls: the seek bar across; under it ▶ / ❚❚ and the time, the Loop and Autoplay toggles, the
+/// speaker (mute) and the volume at the end.
 fn controls(pv: Pv, ctl_r: impl Fn() -> Rect + Copy + 'static) -> impl IntoElement {
     // in the bar's own coordinates
     let local = move |r: Rect| {
@@ -1260,6 +2075,7 @@ fn controls(pv: Pv, ctl_r: impl Fn() -> Rect + Copy + 'static) -> impl IntoEleme
     };
     let glyph = |s: &'static str| text(s).font_family("Segoe MDL2 Assets").text_size(px(14.0)).whitespace_nowrap().pointer_events(PointerEvents::None);
     let playing = move || pv.media.with(|m| m.t.playing);
+    let audio = move || pv.shown.with(|s| s.audio);
     let v = move || pv.media.with(|m| if m.muted { 0.0 } else { m.vol });
     let speaker = move || {
         let v = v();
@@ -1287,7 +2103,14 @@ fn controls(pv: Pv, ctl_r: impl Fn() -> Rect + Copy + 'static) -> impl IntoEleme
             "…".into()
         }
     };
-    view()
+    // the time, where it fits between ▶ and the toggles (or the speaker)
+    let time_fits = move || {
+        let c = ctl_r();
+        let end = opt_btns(c, audio()).first().map_or(mute_btn(c).x, |o| o.1.x) - 4.0;
+        play_btn(c).right() + 12.0 + text_w(&time()) <= end
+    };
+    let opt_hot = signal(None::<Opt>);
+    let mut bar = view()
         .absolute()
         .left(move || px(ctl_r().x))
         .top(move || px(ctl_r().y))
@@ -1302,6 +2125,8 @@ fn controls(pv: Pv, ctl_r: impl Fn() -> Rect + Copy + 'static) -> impl IntoEleme
             let wide = |t: Rect| Rect { x: t.x - 8.0, w: t.w + 16.0, ..t };
             if play_btn(c).contains(x, y) {
                 pv.toggle();
+            } else if let Some(o) = opt_btns(c, pv.shown.with_untracked(|s| s.audio)).into_iter().find(|o| o.1.contains(x, y)) {
+                pv.flip(o.0);
             } else if mute_btn(c).contains(x, y) {
                 pv.mute();
             } else if wide(track(c)).contains(x, y) {
@@ -1363,7 +2188,12 @@ fn controls(pv: Pv, ctl_r: impl Fn() -> Rect + Copy + 'static) -> impl IntoEleme
                 };
                 let f = if m.t.dur > 0.0 { m.t.pos / m.t.dur } else { 0.0 };
                 let p = bar(Painter::new(), track(cr), f);
-                bar(p, vol_track(cr), if m.muted { 0.0 } else { m.vol as f64 })
+                let vt = vol_track(cr);
+                if vt.w > 0.0 {
+                    bar(p, vt, if m.muted { 0.0 } else { m.vol as f64 })
+                } else {
+                    p
+                }
             })
             .absolute()
             .inset(px(0.0))
@@ -1376,9 +2206,10 @@ fn controls(pv: Pv, ctl_r: impl Fn() -> Rect + Copy + 'static) -> impl IntoEleme
         .child(
             label(move || SharedString::from(time()))
                 .absolute()
-                .left(move || px(local(track(ctl_r())).right() + 12.0))
-                .top(move || px(((ctl_r().h - LH) / 2.0).floor()))
+                .left(move || px(pb().right() + 12.0))
+                .top(move || px((pb().y + (pb().h - LH) / 2.0).floor()))
                 .text_color(c(|t| t.muted))
+                .opacity(move || if time_fits() { 1.0_f32 } else { 0.0 })
                 .pointer_events(PointerEvents::None),
         )
         .child(
@@ -1399,7 +2230,39 @@ fn controls(pv: Pv, ctl_r: impl Fn() -> Rect + Copy + 'static) -> impl IntoEleme
                         .pointer_events(PointerEvents::None)
                         .text_color(move || hex(if pv.media.with(|m| m.muted) { now().muted } else { now().text })),
                 ),
-        )
+        );
+    // the toggles: lit while on, a tooltip naming each
+    for o in [Opt::Loop, Opt::Autoplay] {
+        let r = move || opt_btns(ctl_r(), audio()).into_iter().find(|b| b.0 == o).map(|b| local(b.1));
+        let on = move || if o == Opt::Loop { looping() } else { autoplay() };
+        let (icon, key) = if o == Opt::Loop { ("\u{E8EE}", "preview.loop") } else { ("\u{EC57}", "preview.autoplay") }; // repeat all, play in a ring
+        bar = bar.child(
+            view()
+                .absolute()
+                .left(move || px(r().map_or(0.0, |r| r.x)))
+                .top(move || px(r().map_or(0.0, |r| r.y)))
+                .w(move || px(r().map_or(0.0, |r| r.w)))
+                .h(move || px(r().map_or(0.0, |r| r.h)))
+                .rounded(px(6.0))
+                .bg(move || {
+                    let t = now();
+                    if on() {
+                        hex(t.sel)
+                    } else if opt_hot.get() == Some(o) {
+                        hex(t.row)
+                    } else {
+                        hex(t.row).opacity(0.0)
+                    }
+                })
+                .items_center()
+                .justify_center()
+                .tooltip(dynamic(move || tip(crate::i18n::t(key))).into_element())
+                .on_mouse_enter(move |_: &MouseEvent| opt_hot.set(Some(o)))
+                .on_mouse_leave(move |_: &MouseEvent| opt_hot.set(None))
+                .child(glyph(icon).text_color(move || hex(if on() { now().text } else { now().muted }))),
+        );
+    }
+    bar
 }
 
 /// The divider strip at the panel's left: its grip (the middle quarter, lit while the pointer is along the strip
@@ -1502,6 +2365,6 @@ fn end_split(pv: Pv) {
 pub(crate) fn reshow(win: WinId) {
     let Some(pv) = PVS.with(|m| m.borrow().get(&win).copied()) else { return };
     if untracked(|| width(win)) > 0.0 {
-        pv.show(untracked(|| pv_target(win)));
+        pv.show(untracked(|| pv_target(win)), untracked(mode));
     }
 }

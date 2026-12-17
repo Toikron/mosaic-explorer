@@ -214,3 +214,16 @@ Reference: a local clone of https://github.com/longbridge/nsh at the rev pinned 
   (`row_at`): a thumb dragged to row 5 000 000 froze the window (the old UI froze the same way). Rows on screen now
   come from `search::row_shown`, which asks for a missing page on a thread (30 ms later, only if still on screen)
   and bumps the result generation when it lands; `row_at` stays synchronous for actions (rename, selection, ...).
+
+## 2026-12-17: Mosaic 1.4.0's preview pane
+
+- `preview.rs` follows `native_preview.rs` at 1.4.0: the bar at the top with the Preview and Details toggles
+  (`preview_show`: 1, 2, 3; both on puts the Details under the preview, as tall as its rows up to 45 %), the
+  Details from the shell's PreviewDetails list (`preview_native::details`), PDF pages drawn by Windows.Data.Pdf on a
+  thread (`preview_load::pdf_pages`; the first 50, decoded only while on screen), formatted Markdown and font
+  samples as runs of one text (`preview_load::markdown`, `font_sample`, `runs`; a font file is registered with
+  NSH's text engine, `register_font`, where the old pane loaded it in a private collection), SVG drawn by resvg
+  and camera RAW by the shell (`preview_img::picture`), Ctrl+wheel / double-click zoom and drag on pictures and
+  PDFs (the picture fetched bigger, the pages drawn wider, 250 ms after the zoom settles), and the media controls
+  in two rows that keep their height in a short pane, with the Loop and Autoplay toggles (`preview_loop`,
+  `preview_autoplay`) and their tooltips. The three settings are kept in `Prefs::rest` and shared by every window.
