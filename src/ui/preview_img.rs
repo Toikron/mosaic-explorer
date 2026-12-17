@@ -97,3 +97,58 @@ pub(crate) async fn shell_thumb(path: String, size: i32, icon_only: bool) -> Opt
     .ok()
     .flatten()
 }
+
+/// The picture of `path` that fits `size` (any thread): an SVG drawn here, anything else by the shell
+/// (`native_preview.rs` `picture`).
+pub(crate) fn picture(path: &str, size: i32) -> Option<Vec<u8>> {
+    let e = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if matches!(e.as_str(), "svg" | "svgz") {
+        if let Some(png) = svg_png(path, size) {
+            return Some(png);
+        }
+    }
+    crate::shell::thumbnail(path, size, false)
+}
+
+/// An SVG drawn to fit `size` (on white, as a browser shows one), as PNG. Text isn't drawn (resvg built without it).
+pub(crate) fn svg_png(path: &str, size: i32) -> Option<Vec<u8>> {
+    use resvg::{tiny_skia, usvg};
+    let data = std::fs::read(path).ok().filter(|d| d.len() < 32 << 20)?;
+    let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
+    let (w, h) = (tree.size().width(), tree.size().height());
+    let k = size as f32 / w.max(h);
+    let mut pm = tiny_skia::Pixmap::new((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32)?;
+    pm.fill(tiny_skia::Color::WHITE);
+    resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
+    crate::infrastructure::icons::encode_png(pm.data(), pm.width(), pm.height()) // opaque: premultiplied is straight
+}
+
+/// [`picture`] through the shell helper's queue, as [`shell_thumb`]: `Some(None)` when there is none, `None` when
+/// the queue dropped the request.
+pub(crate) async fn picture_thumb(path: String, size: i32) -> Option<Option<Vec<u8>>> {
+    blocking(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::shell::shell_spawn(Box::new(move |dropped| {
+            let _ = tx.send(if dropped { None } else { Some(picture(&path, size)) });
+        }));
+        rx.recv().ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn svg_is_drawn_to_fit() {
+        let f = std::env::temp_dir().join("mosaic-test-wide-nsh.svg");
+        std::fs::write(&f, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="10" height="10" fill="red"/></svg>"#).unwrap();
+        let png = super::svg_png(f.to_str().unwrap(), 200).unwrap();
+        let _ = std::fs::remove_file(&f);
+        let (px, w, h) = super::png_rgba(&png, 200).unwrap();
+        assert_eq!((w, h), (200, 100));
+        assert_eq!(&px[..4], &[255, 0, 0, 255]); // RGBA: red on the left
+        assert_eq!(&px[px.len() - 4..], &[255, 255, 255, 255]); // white on the right
+    }
+}

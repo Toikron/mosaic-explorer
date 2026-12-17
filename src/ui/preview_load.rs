@@ -1,10 +1,11 @@
 //! What the preview reads from a file (`native_preview.rs`: `folder_listing`, `capped`, `archive_listing`,
-//! `load_text`, `load_office_text`, `load_gif`, `decode`, `clock`), unchanged. Everything here blocks: the preview
-//! runs it off the engine (`blocking`).
+//! `load_text`, `load_office_text`, `load_gif`, `decode`, `clock`, `markdown`, `font_sample`, `pdf_pages`),
+//! unchanged. Everything here blocks: the preview runs it off the engine (`blocking`, or a thread of its own).
 
 pub(crate) const VIDEO: &[&str] = &["mp4", "m4v", "mkv", "webm", "avi", "wmv", "asf", "mov", "mpg", "mpeg", "m2ts", "mts", "3gp", "3g2"];
 pub(crate) const AUDIO: &[&str] = &["mp3", "m4a", "aac", "wav", "flac", "wma", "ogg", "oga", "opus", "aif", "aiff", "amr", "ac3"];
-pub(crate) const IMAGES: &[&str] = &["jpg", "jpeg", "jfif", "png", "bmp", "webp", "tif", "tiff", "ico", "heic", "heif", "avif", "jxr", "dds", "tga", "psd"];
+pub(crate) const IMAGES: &[&str] = &["jpg", "jpeg", "jfif", "png", "bmp", "webp", "tif", "tiff", "ico", "heic", "heif", "avif", "jxr", "dds", "tga", "psd",
+    "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "srw", "pef"]; // camera RAW: the shell's codec (Raw Image Extension)
 /// Shown as text even when Windows has a (white, plain) preview handler for them.
 pub(crate) use crate::extract::{OFFICE, TEXTS};
 /// Text past this is cut, so opening a huge log stays instant.
@@ -166,6 +167,272 @@ pub(crate) fn load_gif(path: &str) -> Option<(GifFrame, std::sync::mpsc::Receive
     Some((first, rx))
 }
 
+/// A PDF's pages past this aren't drawn (a note says how many there are).
+pub(crate) const PDF_MAX: u32 = 50;
+/// From the PDF thread: pages in the file (0: couldn't open it), page, its PNG (8-bit RGBA).
+pub(crate) type Page = (u32, usize, Option<Vec<u8>>);
+
+/// Draw a PDF's pages `width` px wide, one by one, on a thread of its own (Windows.Data.Pdf), from `first` on (then
+/// the ones before it), each sent back; it stops once `stop` is set or the receiver is gone.
+pub(crate) fn pdf_pages(path: String, width: u32, first: u32, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::sync::mpsc::Receiver<Page> {
+    use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+    use windows::Storage::Streams::{Buffer, DataReader, InMemoryRandomAccessStream, InputStreamOptions};
+    let (tx, rx) = std::sync::mpsc::channel::<Page>();
+    std::thread::spawn(move || {
+        // SAFETY: COM for this thread of ours (WinRT's calls are made in it).
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let open = || -> windows::core::Result<PdfDocument> {
+            let f = windows::Storage::StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(path.as_str()))?.get()?;
+            PdfDocument::LoadFromFileAsync(&f)?.get()
+        };
+        let Ok(doc) = open() else {
+            let _ = tx.send((0, 0, None));
+            return;
+        };
+        let n = doc.PageCount().unwrap_or(0);
+        if n == 0 {
+            let _ = tx.send((0, 0, None));
+            return;
+        }
+        for i in (first..n.min(PDF_MAX)).chain(0..first.min(n)) {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let draw = || -> windows::core::Result<Vec<u8>> {
+                let o = PdfPageRenderOptions::new()?;
+                o.SetDestinationWidth(width)?;
+                let st = InMemoryRandomAccessStream::new()?;
+                doc.GetPage(i)?.RenderWithOptionsToStreamAsync(&st, &o)?.get()?;
+                let len = st.Size()? as u32;
+                st.Seek(0)?;
+                let buf = st.ReadAsync(&Buffer::Create(len)?, len, InputStreamOptions::None)?.get()?;
+                let mut b = vec![0; buf.Length()? as usize];
+                DataReader::FromBuffer(&buf)?.ReadBytes(&mut b)?;
+                Ok(b)
+            };
+            if tx.send((n, i as usize, draw().ok().and_then(|b| rgba_png(&b)))).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// `png` as 8-bit RGBA, which the pane's decoder takes (Windows may write a page as RGB).
+pub(crate) fn rgba_png(png: &[u8]) -> Option<Vec<u8>> {
+    let mut d = png::Decoder::new(png);
+    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut r = d.read_info().ok()?;
+    let mut px = vec![0; r.output_buffer_size()];
+    let info = r.next_frame(&mut px).ok()?;
+    if info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight {
+        return Some(png.to_vec());
+    }
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => px[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => px[..info.buffer_size()].chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        png::ColorType::Grayscale => px[..info.buffer_size()].iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => px[..info.buffer_size()].chunks(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+        _ => return None,
+    };
+    crate::infrastructure::icons::encode_png(&rgba, info.width, info.height)
+}
+
+/// A page's height per unit of width, from its PNG's header (A4 when it has none).
+pub(crate) fn page_aspect(png: Option<&[u8]>) -> f32 {
+    png.filter(|p| p.len() > 24).map_or(1.414, |p| {
+        let be = |o: usize| u32::from_be_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]) as f32;
+        be(20) / be(16).max(1.0)
+    })
+}
+
+/// How a part of a formatted text looks (`Span`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Span {
+    H(u8), // a heading, level 1–6
+    Bold,
+    Italic,
+    Code,
+    Strike,
+    Link,
+    Size(f32), // px
+}
+
+/// Markdown as text to show: its marks taken out, what they meant as spans (UTF-16 offsets into the text).
+/// Headings, emphasis, code, links, lists, quotes and rules; HTML and tables are left as they are.
+pub(crate) fn markdown(src: &str) -> (String, Vec<(u32, u32, Span)>) {
+    let (mut out, mut spans, mut fence) = (String::new(), Vec::new(), false);
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        let at = n16(&out);
+        let indent = &line[..line.len() - t.len()];
+        let rule = t.replace(' ', "");
+        if fence {
+            out.push_str(line);
+            spans.push((at, n16(&out) - at, Span::Code));
+        } else if let Some((level, rest)) = heading(t) {
+            inline(rest, &mut out, &mut spans);
+            spans.push((at, n16(&out) - at, Span::H(level)));
+        } else if rule.len() >= 3 && ['-', '*', '_'].iter().any(|&c| rule.chars().all(|r| r == c)) {
+            out.push_str("────────────────────────");
+        } else if let Some(q) = t.strip_prefix('>') {
+            out.push_str("┃ ");
+            let from = n16(&out);
+            inline(q.trim_start(), &mut out, &mut spans);
+            spans.push((from, n16(&out) - from, Span::Italic));
+        } else if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|m| t.strip_prefix(m)) {
+            out.push_str(indent);
+            let (mark, item) = match item {
+                _ if item.starts_with("[ ] ") => ("☐ ", &item[4..]),
+                _ if item.starts_with("[x] ") || item.starts_with("[X] ") => ("☑ ", &item[4..]),
+                _ => ("• ", item),
+            };
+            out.push_str(mark);
+            inline(item, &mut out, &mut spans);
+        } else {
+            inline(line, &mut out, &mut spans);
+        }
+        out.push('\n');
+    }
+    (out, spans)
+}
+
+fn n16(s: &str) -> u32 {
+    s.encode_utf16().count() as u32
+}
+
+/// `## Title ##` → (2, "Title").
+fn heading(t: &str) -> Option<(u8, &str)> {
+    let level = t.bytes().take_while(|&c| c == b'#').count();
+    let rest = t[level..].strip_prefix(' ').or_else(|| t[level..].is_empty().then_some(""))?;
+    (1..=6).contains(&level).then(|| (level as u8, rest.trim().trim_end_matches('#').trim_end()))
+}
+
+/// A line's inline marks: `**bold**` `__bold__` `*italic*` `_italic_` `~~struck~~` `` `code` `` `[link](url)`
+/// `![picture](src)`, `\` escapes; a mark with no closing one is plain text.
+fn inline(s: &str, out: &mut String, spans: &mut Vec<(u32, u32, Span)>) {
+    const MARKS: [(&str, Span); 6] = [("**", Span::Bold), ("__", Span::Bold), ("~~", Span::Strike), ("`", Span::Code), ("*", Span::Italic), ("_", Span::Italic)];
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if c == '\\' {
+            if let Some(e) = rest[1..].chars().next().filter(|e| e.is_ascii_punctuation()) {
+                out.push(e);
+                rest = &rest[1 + e.len_utf8()..];
+                continue;
+            }
+        }
+        let img = rest.starts_with("![");
+        if let Some(r) = rest.strip_prefix(if img { "![" } else { "[" }) {
+            if let Some((text, after)) = r.split_once("](").and_then(|(t, a)| Some((t, &a[a.find(')')? + 1..]))) {
+                let at = n16(out);
+                inline(text, out, spans);
+                spans.push((at, n16(out) - at, if img { Span::Italic } else { Span::Link }));
+                rest = after;
+                continue;
+            }
+        }
+        // a `_` inside a word (snake_case) isn't a mark
+        let word = out.chars().last().is_some_and(|p| p.is_alphanumeric());
+        let found = MARKS.iter().filter(|(m, _)| !(m.starts_with('_') && word)).find_map(|(m, sp)| {
+            let r = rest.strip_prefix(m)?;
+            let k = r.find(m).filter(|&k| k > 0 && !r.starts_with(' '))?;
+            Some((*sp, &r[..k], &r[k + m.len()..]))
+        });
+        if let Some((sp, inner, after)) = found {
+            let at = n16(out);
+            if sp == Span::Code {
+                out.push_str(inner);
+            } else {
+                inline(inner, out, spans);
+            }
+            spans.push((at, n16(out) - at, sp));
+            rest = after;
+            continue;
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+}
+
+/// What a font is shown with: its name, the alphabet, digits, then a sentence at growing sizes.
+pub(crate) fn font_sample(name: &str) -> (String, Vec<(u32, u32, Span)>) {
+    let mut out = String::new();
+    let mut spans = Vec::new();
+    let mut line = |t: &str, px: f32| {
+        let at = n16(&out);
+        out.push_str(t);
+        spans.push((at, n16(t), Span::Size(px)));
+        out.push('\n');
+    };
+    line(name, 32.0);
+    line("", 12.0);
+    for t in ["ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz", "0123456789 .,;:!?&@#%*()[]{}"] {
+        line(t, 20.0);
+    }
+    line("", 12.0);
+    for px in [12.0, 16.0, 24.0, 32.0, 48.0, 72.0] {
+        line("The quick brown fox jumps over the lazy dog.", px);
+    }
+    (out, spans)
+}
+
+/// How a run of a formatted text looks: every span over it at once (the old text layout set each span's range on
+/// the same layout, so they add up; a later size wins).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(crate) struct Look {
+    pub heading: u8,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strike: bool,
+    pub link: bool,
+    pub size: Option<f32>,
+}
+
+/// `text` cut where its spans start and end, each run with how it looks (NSH texts take runs, not ranges).
+pub(crate) fn runs(text: &str, spans: &[(u32, u32, Span)]) -> Vec<(String, Look)> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let n = units.len() as u32;
+    let mut cuts: Vec<u32> = vec![0, n];
+    for &(at, len, _) in spans {
+        cuts.push(at.min(n));
+        cuts.push((at + len).min(n));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<(String, Look)> = Vec::new();
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a >= b {
+            continue;
+        }
+        let mut look = Look::default();
+        for &(at, len, sp) in spans {
+            if at <= a && b <= at + len {
+                match sp {
+                    Span::H(l) => look.heading = l,
+                    Span::Bold => look.bold = true,
+                    Span::Italic => look.italic = true,
+                    Span::Code => look.code = true,
+                    Span::Strike => look.strike = true,
+                    Span::Link => look.link = true,
+                    Span::Size(px) => look.size = Some(px),
+                }
+            }
+        }
+        let s = String::from_utf16_lossy(&units[a as usize..b as usize]);
+        match out.last_mut() {
+            Some(last) if last.1 == look => last.0.push_str(&s),
+            _ => out.push((s, look)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +441,43 @@ mod tests {
     fn clock_reads_as_minutes_or_hours() {
         assert_eq!(clock(75.0), "1:15");
         assert_eq!(clock(3725.0), "1:02:05");
+    }
+
+    #[test]
+    fn markdown_marks_become_spans() {
+        let (t, s) = markdown("# Title #\n**bold** and `a*b` in snake_case_name\n- [x] done\n> said\n```\n*raw*\n```\n[link](http://x) \\*lit\\*");
+        assert_eq!(t, "Title\nbold and a*b in snake_case_name\n☑ done\n┃ said\n*raw*\nlink *lit*\n");
+        let at = |w: &str| t.encode_utf16().collect::<Vec<_>>().windows(w.len()).position(|x| String::from_utf16_lossy(x) == w).unwrap() as u32;
+        assert!(s.contains(&(0, 5, Span::H(1))));
+        assert!(s.contains(&(at("bold"), 4, Span::Bold)));
+        assert!(s.contains(&(at("a*b"), 3, Span::Code)));
+        assert!(s.contains(&(at("said"), 4, Span::Italic)));
+        assert!(s.contains(&(at("*raw*"), 5, Span::Code)));
+        assert!(s.contains(&(at("link"), 4, Span::Link)));
+        assert_eq!(s.len(), 6); // nothing in snake_case_name, the code or the escapes
+    }
+
+    #[test]
+    fn runs_cut_where_spans_start_and_end() {
+        let (t, s) = markdown("# A **b**\nplain");
+        let r = runs(&t, &s);
+        let h = Look { heading: 1, ..Look::default() };
+        assert_eq!(r, vec![("A ".to_string(), h), ("b".to_string(), Look { bold: true, ..h }), ("\nplain\n".to_string(), Look::default())]);
+        assert_eq!(runs("é", &[]), vec![("é".to_string(), Look::default())]);
+    }
+
+    #[test]
+    fn pages_come_out_rgba() {
+        let rgb = {
+            let mut out = Vec::new();
+            let mut e = png::Encoder::new(&mut out, 1, 2);
+            e.set_color(png::ColorType::Rgb);
+            e.write_header().unwrap().write_image_data(&[1, 2, 3, 4, 5, 6]).unwrap();
+            out
+        };
+        let png = rgba_png(&rgb).unwrap();
+        assert_eq!(page_aspect(Some(&png)), 2.0);
+        let (px, _, _) = super::super::preview_img::png_rgba(&png, 2).unwrap();
+        assert_eq!(px, [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 }

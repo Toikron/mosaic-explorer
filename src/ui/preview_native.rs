@@ -354,7 +354,8 @@ pub(crate) fn open_handler(win: WinId, path: &str, ext: &str, bg: u32, text: u32
 }
 
 /// Play `path` in window `win`'s preview with the media engine (Edge's player: MFPlay can't open AV1, this can).
-pub(crate) fn play(win: WinId, path: &str, audio: bool, vol: f32, muted: bool) -> bool {
+/// `looping`: a video starts again at its end; `autoplay`: it plays at once (else it waits, paused at its start).
+pub(crate) fn play(win: WinId, path: &str, audio: bool, vol: f32, muted: bool, looping: bool, autoplay: bool) -> bool {
     static MF: std::sync::Once = std::sync::Once::new();
     let hw = host(win);
     // SAFETY: COM calls on this (STA) thread; the notify object lives forever.
@@ -379,10 +380,14 @@ pub(crate) fn play(win: WinId, path: &str, audio: bool, vol: f32, muted: bool) -
             let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine = factory.CreateInstance(0, &at)?;
             engine.SetSource(&BSTR::from(path))?;
-            let _ = engine.SetLoop(!audio); // a video repeats, audio just ends
+            let _ = engine.SetLoop(!audio && looping); // a video repeats (unless told not to), audio just ends
             let _ = engine.SetVolume(vol as f64);
             let _ = engine.SetMuted(muted);
-            engine.Play()?;
+            if autoplay {
+                engine.Play()?;
+            } else {
+                let _ = engine.Pause(); // loads it, to wait at its first frame
+            }
             Ok(engine)
         };
         let Ok(engine) = make() else { return false };
@@ -406,8 +411,8 @@ pub(crate) struct Times {
 }
 
 /// Every 250 ms while media is open: the time, for the bar; gives up on files Media Foundation can't open, and
-/// restarts a video that ended despite looping (some sources).
-pub(crate) fn tick(win: WinId) -> Option<Times> {
+/// restarts a video that ended despite `looping` (some sources).
+pub(crate) fn tick(win: WinId, looping: bool) -> Option<Times> {
     let (_, Some(p), audio) = parts(win) else { return None };
     let started = NATIVE.with(|n| n.borrow().get(&win).map(|x| x.started)).unwrap_or_else(Instant::now);
     // SAFETY: calls on this thread's engine.
@@ -419,7 +424,7 @@ pub(crate) fn tick(win: WinId) -> Option<Times> {
             clear(win);
             return Some(Times { failed: true, ..Default::default() });
         }
-        if known && !audio && ended {
+        if known && !audio && looping && ended {
             let _ = p.SetCurrentTime(0.0);
             let _ = p.Play();
         }
@@ -460,5 +465,45 @@ pub(crate) fn volume(win: WinId, vol: f32, muted: bool) {
     unsafe {
         let _ = p.SetVolume(vol as f64);
         let _ = p.SetMuted(muted);
+    }
+}
+
+/// Window `win`'s video starts again at its end, or not (the Loop toggle).
+pub(crate) fn set_loop(win: WinId, on: bool) {
+    let (_, Some(p), audio) = parts(win) else { return };
+    // SAFETY: a call on this thread's engine.
+    unsafe {
+        let _ = p.SetLoop(on && !audio);
+    }
+}
+
+/// What Explorer's details pane lists for `path`: its type's PreviewDetails properties, as the shell words them
+/// (`native_preview.rs` `shell_details`).
+pub(crate) fn details(path: &str) -> Vec<(String, String)> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::IShellItem2;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyDescription, IPropertyDescriptionList, IPropertyStore, PSFormatForDisplayAlloc, GPS_DEFAULT, PDFF_DEFAULT};
+    // PKEY_PropList_PreviewDetails
+    let list_key = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xc9944a21_a406_48fe_8225_aec7e24c211b), pid: 8 };
+    // SAFETY: COM calls on this (STA) thread; each string the shell allocates is freed once read.
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(&windows::core::HSTRING::from(path), None) else { return Vec::new() };
+        let (Ok(list), Ok(store)) = (item.GetPropertyDescriptionList::<IPropertyDescriptionList>(&list_key), item.GetPropertyStore::<IPropertyStore>(GPS_DEFAULT)) else { return Vec::new() };
+        let text = |p: PWSTR| {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        };
+        (0..list.GetCount().unwrap_or(0))
+            .filter_map(|i| {
+                let d: IPropertyDescription = list.GetAt(i).ok()?;
+                let mut k = PROPERTYKEY::default();
+                d.GetPropertyKey(&mut k).ok()?;
+                let v = text(PSFormatForDisplayAlloc(&k, &store.GetValue(&k).ok()?, PDFF_DEFAULT).ok()?);
+                let n = text(d.GetDisplayName().ok()?);
+                (!v.trim().is_empty() && !n.is_empty()).then_some((n, v))
+            })
+            .collect()
     }
 }
