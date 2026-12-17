@@ -1186,7 +1186,7 @@ fn pv_target(win: WinId) -> Target {
     state::results().with(|r| r.0.get(&id).map(|r| r.gen)); // new rows
     match n {
         0 => Target::Note("Select a file to preview"),
-        1 => match first.and_then(|i| untracked(|| search::row_at(id, i))) {
+        1 => match first.and_then(|i| untracked(|| search::row_at(id, i)).filter(|r| !r.head)) {
             None => Target::Note(""),
             Some(r) => Target::File {
                 path: r.path.clone(),
