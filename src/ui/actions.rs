@@ -184,7 +184,7 @@ pub(super) fn delete(win: WinId, id: PaneId, paths: Vec<String>, recycle: bool) 
         return;
     }
     let question = t(if recycle { "confirm.recycle" } else { "confirm.delete_now" }).replace("{n}", &plural(paths.len()));
-    start_delete(paths, recycle, super::dialogs::confirm(win, question), move |result| {
+    start_delete(win, paths, recycle, super::dialogs::confirm(win, question), move |result| {
         let warning = match result {
             Ok(report) => {
                 let n = report.gone.len();
@@ -213,7 +213,11 @@ pub(super) fn delete(win: WinId, id: PaneId, paths: Vec<String>, recycle: bool) 
                 }
                 details.join("\n\n")
             }
-            Err(e) => t("status.failed").replace("{e}", &e),
+            Err(e) => {
+                let msg = t("status.failed").replace("{e}", &e);
+                flash(win, msg.clone());
+                msg
+            }
         };
         super::dialogs::detach(super::dialogs::warn(warning));
     });
@@ -222,6 +226,7 @@ pub(super) fn delete(win: WinId, id: PaneId, paths: Vec<String>, recycle: bool) 
 /// The menu, the original list and even the focused tab may be rebuilt while
 /// Windows has the modal dialog. Keep both the answer and the work independent.
 pub(super) fn start_delete(
+    win: WinId,
     paths: Vec<String>,
     recycle: bool,
     confirm: impl std::future::Future<Output = bool> + 'static,
@@ -231,8 +236,22 @@ pub(super) fn start_delete(
         if !confirm.await {
             return;
         }
+        // Explorer may delay the progress window for quick operations. Show
+        // activity immediately, including preview release and queue preparation.
+        let n = paths.len();
+        let pending = global::<Deleting>();
+        pending.update(|d| *d.0.entry(win).or_default() += n);
         super::preview::release_wait(&paths).await;
-        done(fileops::delete_selected(paths, recycle).await);
+        let result = fileops::delete_selected(paths, recycle, super::windows::hwnd(win)).await;
+        pending.update(|d| {
+            if let Some(count) = d.0.get_mut(&win) {
+                *count -= n;
+                if *count == 0 {
+                    d.0.remove(&win);
+                }
+            }
+        });
+        done(result);
     });
 }
 
@@ -368,6 +387,10 @@ pub(crate) fn expect_new(dir: &str) {
 
 // ---- the status bar's text (`flash`, `status`) --------------------------------------------------------------
 
+/// Number of selected items in ongoing delete operations, per window.
+#[derive(Clone, Default)]
+struct Deleting(HashMap<WinId, usize>);
+
 /// Per window: a message the status bar shows until a time instead of its counts.
 #[derive(Clone, Default)]
 struct Flash(HashMap<WinId, (String, Instant)>);
@@ -406,6 +429,9 @@ pub(crate) fn num(n: usize) -> String {
 /// items", "$o items | Size: $s | Date Modified: $m | Path: $p", "$o items | $x items selected | $z", with the
 /// index's progress (`status`).
 pub(crate) fn status_text(win: WinId) -> String {
+    if let Some(n) = global::<Deleting>().with(|d| d.0.get(&win).copied()) {
+        return format!("{}… {}", t("menu.delete"), plural(n));
+    }
     if let Some(m) = global::<Flash>().with(|f| f.0.get(&win).filter(|m| Instant::now() < m.1).map(|m| m.0.clone())) {
         return m;
     }

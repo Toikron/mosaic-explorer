@@ -79,12 +79,12 @@ pub(crate) struct DeleteReport {
 
 /// Shell objects must stay on one STA. A shared blocking worker can already
 /// belong to another COM apartment, so own a thread for the whole selection.
-pub(crate) async fn delete_selected(paths: Vec<String>, recycle: bool) -> Result<DeleteReport, String> {
+pub(crate) async fn delete_selected(paths: Vec<String>, recycle: bool, owner: Option<isize>) -> Result<DeleteReport, String> {
     let (send, recv) = oneshot::channel();
     std::thread::Builder::new()
         .name("Mosaic delete".into())
         .spawn(move || {
-            let _ = send.send(delete_sta(&paths, recycle));
+            let _ = send.send(delete_sta(&paths, recycle, owner));
         })
         .map_err(|e| e.to_string())?;
     recv.await.map_err(|e| e.to_string())?
@@ -121,13 +121,22 @@ fn undo_path(path: String) -> String {
     path
 }
 
-fn delete_sta(paths: &[String], recycle: bool) -> Result<DeleteReport, String> {
+/// Let Explorer show its progress and Cancel button. Mosaic already confirmed
+/// the selection and reports skipped items, so suppress only those two prompts.
+fn delete_flags(recycle: bool) -> windows::Win32::UI::Shell::FILEOPERATION_FLAGS {
+    use windows::Win32::UI::Shell::{FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS, FOF_WANTNUKEWARNING};
+    let mut flags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NO_CONNECTED_ELEMENTS;
+    if recycle {
+        flags |= FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING;
+    }
+    flags
+}
+
+fn delete_sta(paths: &[String], recycle: bool, owner: Option<isize>) -> Result<DeleteReport, String> {
     use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::Shell::{
-        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE,
-        FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS, FOF_SILENT, FOF_WANTNUKEWARNING,
-    };
+    use windows::Win32::UI::Shell::{FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName};
 
     struct Apartment;
     impl Drop for Apartment {
@@ -140,13 +149,10 @@ fn delete_sta(paths: &[String], recycle: bool) -> Result<DeleteReport, String> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().map_err(|e| e.to_string())?;
     let _apartment = Apartment;
     let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }.map_err(|e| e.to_string())?;
-    // NOERRORUI without EARLYFAILURE lets Windows continue past locked items.
-    // Mosaic reports failures itself, including items rejected before queuing.
-    let mut flags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NO_CONNECTED_ELEMENTS;
-    if recycle {
-        flags |= FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING;
+    if let Some(h) = owner {
+        unsafe { op.SetOwnerWindow(HWND(h as _)) }.map_err(|e| e.to_string())?;
     }
-    unsafe { op.SetOperationFlags(flags) }.map_err(|e| e.to_string())?;
+    unsafe { op.SetOperationFlags(delete_flags(recycle)) }.map_err(|e| e.to_string())?;
     let mut report = DeleteReport::default();
     let mut queued = Vec::new();
     for path in prune_nested(paths) {
@@ -297,6 +303,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_deletes_allow_shell_progress_and_keep_recycling_explicit() {
+        use windows::Win32::UI::Shell::{FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING};
+        for recycle in [true, false] {
+            let flags = delete_flags(recycle);
+            assert!(!flags.contains(FOF_SILENT));
+            assert!(flags.contains(FOF_NOERRORUI));
+            assert!(!flags.contains(FOFX_EARLYFAILURE));
+            assert_eq!(flags.contains(FOFX_RECYCLEONDELETE), recycle);
+            assert_eq!(flags.contains(FOF_WANTNUKEWARNING), recycle);
+        }
+    }
+
+    #[test]
     fn prune_nested_drops_children_and_duplicates_only() {
         let v = vec![
             r"C:\Users\A\Desktop\tequila-win64\tequila.exe".to_string(),
@@ -347,22 +366,26 @@ mod tests {
         assert_eq!(recycled_from(&[3, 0, 0]), None);
     }
 
-    /// Recycles 1000 temp files and times putting them back (`cargo test -- --ignored restore_many`).
+    /// Exercise Explorer's progress dialog on a large selection, then time Undo.
     #[test]
-    #[ignore]
+    #[ignore = "shows Windows progress while recycling and restoring 1000 temporary files"]
     fn restore_many_is_quick() {
-        let dir = &std::env::temp_dir().join("mosaic-restore-test");
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).unwrap();
+        let tag = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("MosaicQA-progress-{tag}"));
+        std::fs::create_dir(&dir).unwrap();
         let paths: Vec<String> = (0..1000).map(|i| dir.join(format!("u{i}.txt")).to_string_lossy().into_owned()).collect();
         for p in &paths {
             std::fs::write(p, "x").unwrap();
         }
-        delete_many(&paths, true).unwrap();
+        let report = delete_sta(&paths, true, None).unwrap();
         let t = std::time::Instant::now();
-        let back = restore(&paths);
+        let back = restore(&report.gone);
         eprintln!("restored {back} in {:?}", t.elapsed());
+        assert!(report.failed.is_empty(), "{:?}", report.failed.first());
         assert_eq!(back, paths.len());
-        let _ = std::fs::remove_dir_all(dir);
+        for p in paths {
+            std::fs::remove_file(p).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 }

@@ -235,6 +235,11 @@ pub(crate) fn open(args: Vec<String>) -> Option<WinId> {
     Some(win)
 }
 
+/// Owner for native Shell progress dialogs, even when focus moves to another window.
+pub(crate) fn hwnd(win: WinId) -> Option<isize> {
+    HWNDS.with(|m| m.borrow().get(&win).copied())
+}
+
 /// What's needed to know of the window on screen: its HWND (from an element of its content).
 pub(crate) fn track(win: WinId, r: ElementRef) {
     if HWNDS.with(|m| m.borrow().contains_key(&win)) {
@@ -334,7 +339,7 @@ pub(crate) fn fullscreen(win: WinId) {
         let back = FULL.with(|m| m.borrow_mut().remove(&win)).map_or(WindowMode::Normal, |f| f.0);
         r.set_mode(back);
     } else {
-        let place = HWNDS.with(|m| m.borrow().get(&win).copied()).map(place_of).unwrap_or_default();
+        let place = hwnd(win).map(place_of).unwrap_or_default();
         FULL.with(|m| m.borrow_mut().insert(win, (mode, place)));
         r.set_mode(WindowMode::FullScreen);
     }
@@ -370,7 +375,7 @@ pub(crate) fn cursor_pos() -> (i32, i32) {
 pub(crate) fn cursor_outside(win: WinId) -> Option<(i32, i32)> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    let h = HWNDS.with(|m| m.borrow().get(&win).copied())?;
+    let h = hwnd(win)?;
     let (x, y) = cursor_pos();
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a plain query.

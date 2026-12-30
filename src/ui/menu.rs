@@ -984,7 +984,7 @@ mod tests {
                 run: RustCall::Op(Box::new(move |_| {
                     let (list, ()) = create_root(|| {
                         let confirm = async move { run_on_main_thread(move || accept).await.unwrap() };
-                        super::super::actions::start_delete(paths, true, confirm, move |r| tx.send(r).unwrap());
+                        super::super::actions::start_delete(1, paths, true, confirm, move |r| tx.send(r).unwrap());
                     });
                     list.dispose();
                     Ok(Box::new(()) as Box<dyn ToJs>)
