@@ -58,20 +58,128 @@ fn prune_nested(paths: &[String]) -> Vec<String> {
     let mut order: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
     order.sort_by_key(|p| p.len());
     let mut kept: Vec<String> = Vec::new();
-    let mut kept_prefixes: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for p in order {
         let low = p.trim_end_matches('\\').to_lowercase();
-        if !seen.insert(low.clone()) {
+        if low.match_indices('\\').any(|(i, _)| seen.contains(&low[..i])) {
             continue;
         }
-        if kept_prefixes.iter().any(|pref| low.starts_with(pref.as_str())) {
-            continue;
+        if seen.insert(low) {
+            kept.push(p.to_string());
         }
-        kept_prefixes.push(format!("{low}\\"));
-        kept.push(p.to_string());
     }
     kept
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct DeleteReport {
+    pub gone: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Shell objects must stay on one STA. A shared blocking worker can already
+/// belong to another COM apartment, so own a thread for the whole selection.
+pub(crate) async fn delete_selected(paths: Vec<String>, recycle: bool) -> Result<DeleteReport, String> {
+    let (send, recv) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("Mosaic delete".into())
+        .spawn(move || {
+            let _ = send.send(delete_sta(&paths, recycle));
+        })
+        .map_err(|e| e.to_string())?;
+    recv.await.map_err(|e| e.to_string())?
+}
+
+/// PerformOperations can return success after skipping a locked file. Probe
+/// the remaining path for a sharing or permission error without changing it.
+fn delete_error(path: &str) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(exact(path))
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// Explorer records the long spelling in the Recycle Bin. Expand 8.3 names
+/// before the item disappears, without resolving symlinks to their targets.
+fn undo_path(path: String) -> String {
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    if path.contains('~') {
+        let short: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let n = unsafe { GetLongPathNameW(short.as_ptr(), std::ptr::null_mut(), 0) };
+        if n > 0 {
+            let mut long = vec![0; n as usize];
+            let len = unsafe { GetLongPathNameW(short.as_ptr(), long.as_mut_ptr(), n) };
+            if len > 0 && len < n {
+                return String::from_utf16(&long[..len as usize]).unwrap_or(path);
+            }
+        }
+    }
+    path
+}
+
+fn delete_sta(paths: &[String], recycle: bool) -> Result<DeleteReport, String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE,
+        FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS, FOF_SILENT, FOF_WANTNUKEWARNING,
+    };
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    // SAFETY: the guard balances successful initialization on this thread,
+    // after the operation and all its shell items have been released.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().map_err(|e| e.to_string())?;
+    let _apartment = Apartment;
+    let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }.map_err(|e| e.to_string())?;
+    // NOERRORUI without EARLYFAILURE lets Windows continue past locked items.
+    // Mosaic reports failures itself, including items rejected before queuing.
+    let mut flags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NO_CONNECTED_ELEMENTS;
+    if recycle {
+        flags |= FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING;
+    }
+    unsafe { op.SetOperationFlags(flags) }.map_err(|e| e.to_string())?;
+    let mut report = DeleteReport::default();
+    let mut queued = Vec::new();
+    for path in prune_nested(paths) {
+        let queue = || -> Result<(), String> {
+            if !Path::new(&path).is_absolute() || path.contains('\0') || Path::new(&path).parent().is_none() {
+                return Err(std::io::Error::from_raw_os_error(123).to_string());
+            }
+            wild(std::iter::once(path.as_str()))?;
+            // An indexed result may be stale or inaccessible (e.g. Prefetch).
+            // Don't mistake a file that was already missing for a successful delete.
+            std::fs::symlink_metadata(exact(&path)).map_err(|e| e.to_string())?;
+            let item: IShellItem = unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.as_str()), None) }.map_err(|e| e.to_string())?;
+            unsafe { op.DeleteItem(&item, None) }.map_err(|e| e.to_string())
+        };
+        match queue() {
+            Ok(()) => queued.push(if recycle { undo_path(path) } else { path }),
+            Err(e) => report.failed.push((path, e)),
+        }
+    }
+    if !queued.is_empty() {
+        let error = unsafe { op.PerformOperations() }.err().map(|e| e.to_string());
+        for path in queued {
+            match std::fs::symlink_metadata(exact(&path)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => report.gone.push(path),
+                Err(e) => report.failed.push((path, e.to_string())),
+                Ok(_) => {
+                    let reason = delete_error(&path).or_else(|| error.clone()).unwrap_or_default();
+                    report.failed.push((path, reason));
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Delete every item in `paths` in a single shell operation: to the Recycle Bin with `recycle` (one undo group and

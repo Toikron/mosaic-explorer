@@ -183,36 +183,56 @@ pub(super) fn delete(win: WinId, id: PaneId, paths: Vec<String>, recycle: bool) 
         flash(win, t("status.nothing_deleted").into());
         return;
     }
-    spawn(async move {
-        let question = t(if recycle { "confirm.recycle" } else { "confirm.delete_now" }).replace("{n}", &plural(paths.len()));
-        if !super::dialogs::confirm(win, question).await {
+    let question = t(if recycle { "confirm.recycle" } else { "confirm.delete_now" }).replace("{n}", &plural(paths.len()));
+    start_delete(paths, recycle, super::dialogs::confirm(win, question), move |result| {
+        let warning = match result {
+            Ok(report) => {
+                let n = report.gone.len();
+                if recycle && n > 0 {
+                    did(Undo::Recycled(report.gone));
+                }
+                if n > 0 {
+                    if state::pane_untracked(id).is_some() {
+                        super::pane::set_sel(id, Vec::new(), None, Some(None));
+                    }
+                    search::relist_soon();
+                    search::run(id, 0, true);
+                }
+                let msg = if n == 0 {
+                    t("status.nothing_deleted").to_owned()
+                } else {
+                    t(if recycle { "status.moved_recycle" } else { "status.deleted" }).replace("{n}", &plural(n))
+                };
+                flash(win, msg.clone());
+                if report.failed.is_empty() {
+                    return;
+                }
+                let mut details = vec![msg, t("status.failed").replace("{e}", &plural(report.failed.len()))];
+                for (path, reason) in report.failed.iter().take(5) {
+                    details.push(if reason.is_empty() { path.clone() } else { format!("{path}\n{reason}") });
+                }
+                details.join("\n\n")
+            }
+            Err(e) => t("status.failed").replace("{e}", &e),
+        };
+        super::dialogs::detach(super::dialogs::warn(warning));
+    });
+}
+
+/// The menu, the original list and even the focused tab may be rebuilt while
+/// Windows has the modal dialog. Keep both the answer and the work independent.
+pub(super) fn start_delete(
+    paths: Vec<String>,
+    recycle: bool,
+    confirm: impl std::future::Future<Output = bool> + 'static,
+    done: impl FnOnce(Result<fileops::DeleteReport, String>) + 'static,
+) {
+    super::dialogs::detach(async move {
+        if !confirm.await {
             return;
         }
         super::preview::release_wait(&paths).await;
-        let result = blocking(move || {
-            let res = fileops::delete_many(&paths, recycle);
-            let gone: Vec<_> = paths.into_iter().filter(|p| matches!(std::fs::symlink_metadata(fileops::exact(p)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)).collect();
-            (res, gone)
-        })
-        .await;
-        let Ok((res, gone)) = result else {
-            flash(win, t("status.nothing_deleted").into());
-            return;
-        };
-        let n = gone.len();
-        if recycle && n > 0 {
-            did(Undo::Recycled(gone));
-        }
-        search::relist_soon();
-        if n > 0 && state::pane_untracked(id).is_some() {
-            super::pane::set_sel(id, Vec::new(), None, Some(None));
-        }
-        let msg = match res {
-            Err(e) => t("status.failed").replace("{e}", &e),
-            Ok(()) if n == 0 => t("status.nothing_deleted").into(),
-            Ok(()) => t(if recycle { "status.moved_recycle" } else { "status.deleted" }).replace("{n}", &plural(n)),
-        };
-        flash(win, msg);
+        done(fileops::delete_selected(paths, recycle).await);
     });
 }
 

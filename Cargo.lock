@@ -1409,6 +1409,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-windows",
+ "oneshot",
  "parking_lot",
  "png 0.17.16",
  "rayon",

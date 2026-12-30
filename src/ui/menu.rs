@@ -945,6 +945,89 @@ mod tests {
         }
     }
 
+    /// No desktop automation. Simulate the modal answer on NSH's main thread,
+    /// dispose the list, then exercise the real Windows worker and restore.
+    #[test]
+    #[ignore = "moves temporary files into the Windows Recycle Bin and restores them"]
+    fn confirmed_delete_recycles_and_restores_after_list_disposal() {
+        use crate::infrastructure::fileops;
+        use nsh_core::element::{create_root, RustCall, RustOp, ToJs};
+        use nsh_core::{ApproxTextEngine, Core, Op};
+        use std::fs;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Instant, SystemTime};
+
+        let tag = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("MosaicQA-{tag}"));
+        fs::create_dir(&dir).unwrap();
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let path = |p: std::path::PathBuf| p.to_str().unwrap().to_owned();
+        let first = path(dir.join("one.txt"));
+        let second = path(sub.join("two.txt"));
+        let locked = path(dir.join("busy.txt"));
+        let missing = path(dir.join("missing.txt"));
+        for p in [&first, &second, &locked] {
+            fs::write(p, p.as_bytes()).unwrap();
+        }
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+        for (accept, paths) in [
+            (false, vec![first.clone()]),
+            (true, vec![first.clone()]),
+            (true, vec![missing.clone(), locked.clone(), first.clone(), second.clone()]),
+        ] {
+            let multi = paths.len() > 1;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+            core.apply(Op::Rust(RustOp {
+                call: 0,
+                run: RustCall::Op(Box::new(move |_| {
+                    let (list, ()) = create_root(|| {
+                        let confirm = async move { run_on_main_thread(move || accept).await.unwrap() };
+                        super::super::actions::start_delete(paths, true, confirm, move |r| tx.send(r).unwrap());
+                    });
+                    list.dispose();
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            })).unwrap();
+            core.run_component_tasks();
+            let tasks = core.take_main_thread_tasks();
+            assert_eq!(tasks.len(), 1);
+            for task in tasks {
+                task.run();
+            }
+            core.run_component_tasks();
+            if !accept {
+                assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+                assert!(std::path::Path::new(&first).exists());
+                continue;
+            }
+            let start = Instant::now();
+            let report = loop {
+                core.run_component_tasks();
+                if let Ok(result) = rx.try_recv() {
+                    break result.unwrap();
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "delete never completed");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let restored = fileops::restore(&report.gone);
+            assert_eq!(restored, report.gone.len(), "{report:?}");
+            assert_eq!(report.gone.len(), if multi { 2 } else { 1 }, "{report:?}");
+            assert_eq!(report.failed.len(), if multi { 2 } else { 0 }, "{report:?}");
+            assert!(report.failed.iter().all(|(_, reason)| !reason.is_empty()), "{report:?}");
+            for p in [&first, &second] {
+                assert_eq!(fs::read(p).unwrap(), p.as_bytes());
+            }
+        }
+        drop(lock);
+        for p in [first, second, locked] {
+            fs::remove_file(p).unwrap();
+        }
+        fs::remove_dir(sub).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     fn f(q: &str, caret: usize) -> Field {
         Field { q: q.into(), caret, anchor: caret }
     }
