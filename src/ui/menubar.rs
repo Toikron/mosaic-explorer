@@ -121,6 +121,8 @@ fn items(win: WinId, menu: usize) -> Vec<Item> {
             Item::new(t("menu.open"), a(Act::Open)).key("Enter"),
             Item::new(t("menu.open_folder"), a(Act::Reveal)),
             Item::sep(),
+            Item::new(t("new.folder"), a(Act::NewFolder)).key("Ctrl+Shift+N"),
+            Item::sep(),
             Item::new(t("menu.copy_path"), a(Act::Path)),
             Item::new(t("menu.properties"), a(Act::Props)),
             Item::sep(),

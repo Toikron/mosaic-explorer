@@ -330,7 +330,7 @@ impl Matcher {
         match pred {
             Pred::File => !e.is_dir,
             Pred::Folder => e.is_dir,
-            Pred::Ext(list) => ext_allows(e.name_lower, list),
+            Pred::Ext(list) => !e.is_dir && ext_allows(e.name_lower, list),
             Pred::Size(filter) => !e.is_dir && size_within(e.size, filter),
             Pred::Date { field, filter } => {
                 let value = match field {
@@ -1556,6 +1556,16 @@ mod tests {
     fn ext_tolerates_leading_dot() {
         assert!(hits(&matcher("ext:.dll"), "user32.dll", false, None));
         assert!(hits(&matcher("ext:.dll,.exe"), "app.exe", false, None));
+    }
+
+    #[test]
+    fn ext_and_image_filter_exclude_folders() {
+        assert!(!hits(&matcher("ext:png"), "icons.png", true, None));
+        assert!(hits(&matcher("ext:png"), "icons.png", false, None));
+        assert!(!hits(&matcher("(png) ext:jpg;jpeg;png"), "assets.png", true, None));
+        assert!(hits(&matcher("(png) ext:jpg;jpeg;png"), "photo.png", false, None));
+        assert!(!hits(&matcher("images:"), "backup.png", true, None));
+        assert!(hits(&matcher("images:"), "backup.png", false, None));
     }
 
     #[test]

@@ -122,7 +122,8 @@ fn stepper(r: Rect) -> (Rect, Rect, Rect) {
 
 /// The notes as items: (is it a bullet, its text).
 fn items(info: &Info) -> Vec<(bool, String)> {
-    let n = if info.notes.is_empty() { t("update.no_notes").to_string() } else { info.notes.clone() };
+    let n = update::notes(info);
+    let n = if n.is_empty() { t("update.no_notes") } else { n };
     n.lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| match l.strip_prefix("• ") {
