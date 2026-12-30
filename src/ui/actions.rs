@@ -142,7 +142,7 @@ pub(crate) fn act(win: WinId, a: Act) {
         Act::Open => {
             // every one asked about is opened (the count is of the paths actually in hand)
             spawn(async move {
-                if paths.len() > 5 && !confirm(t("confirm.open_items").replace("{n}", &paths.len().to_string())).await {
+                if paths.len() > 5 && !super::dialogs::confirm(win, t("confirm.open_items").replace("{n}", &paths.len().to_string())).await {
                     return;
                 }
                 for p in &paths {
@@ -171,44 +171,49 @@ pub(crate) fn act(win: WinId, a: Act) {
             });
             return;
         }
-        Act::Del | Act::DelNow => {
-            let recycle = matches!(a, Act::Del);
-            spawn(async move {
-                if !confirm(t(if recycle { "confirm.recycle" } else { "confirm.delete_now" }).replace("{n}", &plural(n))).await {
-                    return;
-                }
-                super::preview::release(&paths);
-                let Ok((res, gone)) = blocking(move || {
-                    let res = fileops::delete_many(&paths, recycle);
-                    let gone: Vec<String> = paths.iter().filter(|p| !fileops::exact(p).exists()).cloned().collect();
-                    (res, gone)
-                })
-                .await
-                else {
-                    return;
-                };
-                if recycle && !gone.is_empty() {
-                    did(Undo::Recycled(gone.clone()));
-                }
-                let gone = gone.len();
-                search::relist_soon();
-                super::pane::set_sel(id, Vec::new(), None, Some(None));
-                let msg = if let (0, Err(e)) = (gone, &res) {
-                    t("status.failed").replace("{e}", e)
-                } else if gone == 0 {
-                    t("status.nothing_deleted").into()
-                } else if recycle {
-                    t("status.moved_recycle").replace("{n}", &plural(gone))
-                } else {
-                    t("status.deleted").replace("{n}", &plural(gone))
-                };
-                flash(win, msg);
-            });
-            return;
-        }
+        Act::Del | Act::DelNow => return delete(win, id, paths, matches!(a, Act::Del)),
         _ => return, // the ones above, with no selection needed
     };
     flash(win, msg);
+}
+
+/// Use the paths the user acted on, even if a live refresh reorders the list while the menu is open.
+pub(super) fn delete(win: WinId, id: PaneId, paths: Vec<String>, recycle: bool) {
+    if paths.is_empty() {
+        flash(win, t("status.nothing_deleted").into());
+        return;
+    }
+    spawn(async move {
+        let question = t(if recycle { "confirm.recycle" } else { "confirm.delete_now" }).replace("{n}", &plural(paths.len()));
+        if !super::dialogs::confirm(win, question).await {
+            return;
+        }
+        super::preview::release_wait(&paths).await;
+        let result = blocking(move || {
+            let res = fileops::delete_many(&paths, recycle);
+            let gone: Vec<_> = paths.into_iter().filter(|p| matches!(std::fs::symlink_metadata(fileops::exact(p)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)).collect();
+            (res, gone)
+        })
+        .await;
+        let Ok((res, gone)) = result else {
+            flash(win, t("status.nothing_deleted").into());
+            return;
+        };
+        let n = gone.len();
+        if recycle && n > 0 {
+            did(Undo::Recycled(gone));
+        }
+        search::relist_soon();
+        if n > 0 && state::pane_untracked(id).is_some() {
+            super::pane::set_sel(id, Vec::new(), None, Some(None));
+        }
+        let msg = match res {
+            Err(e) => t("status.failed").replace("{e}", &e),
+            Ok(()) if n == 0 => t("status.nothing_deleted").into(),
+            Ok(()) => t(if recycle { "status.moved_recycle" } else { "status.deleted" }).replace("{n}", &plural(n)),
+        };
+        flash(win, msg);
+    });
 }
 
 /// Where the mouse is on the screen (device pixels).
@@ -236,17 +241,6 @@ fn find_dupes(id: PaneId, dir: &str) {
 /// The window's HWND (on the main thread only).
 fn owner() -> windows_sys::Win32::Foundation::HWND {
     nsh_platform_windows::presenting_window().map_or(std::ptr::null_mut(), |h| h.0 as _)
-}
-
-/// A yes/no question in a message box owned by the window (`confirm`).
-async fn confirm(text: String) -> bool {
-    run_on_main_thread(move || unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_ICONQUESTION, MB_OKCANCEL};
-        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        MessageBoxW(owner(), w(&text).as_ptr(), w("Mosaic").as_ptr(), MB_OKCANCEL | MB_ICONQUESTION) == IDOK
-    })
-    .await
-    .unwrap_or(false)
 }
 
 /// Text on the clipboard, owned by the window (`clip_text`): on the main thread.

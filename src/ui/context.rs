@@ -162,7 +162,7 @@ fn cursor() -> (i32, i32) {
 
 /// Explorer's menu at window point (`x`, `y`) of window `win` for `paths` (with `bg`, the folder `paths[0]`'s empty
 /// space; none: only `extras`), then what was picked: by Explorer, or by Mosaic for its own entries.
-fn explorer_menu(win: WinId, paths: Vec<String>, bg: bool, extras: Vec<Item>, pick: Rc<Cell<Option<Pick>>>, x: f32, y: f32) {
+fn explorer_menu(win: WinId, pane: PaneId, paths: Vec<String>, bg: bool, extras: Vec<Item>, pick: Rc<Cell<Option<Pick>>>, x: f32, y: f32) {
     spawn(async move {
         let asked = paths.clone();
         let got = if paths.is_empty() { None } else { blocking(move || shell::menu_items(&asked, bg)).await.ok().flatten() };
@@ -191,7 +191,7 @@ fn explorer_menu(win: WinId, paths: Vec<String>, bg: bool, extras: Vec<Item>, pi
                 Some(Pick::Rename) => act(win, Act::Rename),
                 Some(Pick::Delete) => {
                     let shift = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT as i32) } < 0;
-                    act(win, if shift { Act::DelNow } else { Act::Del });
+                    super::actions::delete(win, pane, paths, !shift);
                 }
                 Some(Pick::Mine(a)) => mine(win, a),
                 _ => {}
@@ -246,12 +246,12 @@ pub(crate) fn list_menu(id: PaneId, e: &ContextMenuEvent) {
     if l.count() == 0 {
         let here = super::search::listed_dir(&p.args.q);
         let extras = bg_extras(&p, &pick);
-        return explorer_menu(win, here.into_iter().collect(), true, extras, pick, x, y);
+        return explorer_menu(win, id, here.into_iter().collect(), true, extras, pick, x, y);
     }
     let one_dir = l.count() == 1 && l.sel.first().and_then(|s| super::search::row_at(id, s.0)).is_some_and(|r| r.is_dir);
     let paths = super::search::sel_paths(id);
     let extras = item_extras(one_dir, &pick);
-    explorer_menu(win, paths, false, extras, pick, x, y);
+    explorer_menu(win, id, paths, false, extras, pick, x, y);
 }
 
 // ---- dropdowns (`drop_menu`) --------------------------------------------------------------------------------

@@ -1169,9 +1169,8 @@ pub(crate) fn release(paths: &[String]) -> bool {
 }
 
 /// [`release`], waiting until the UI thread has let go.
-#[allow(dead_code)]
-pub(crate) async fn release_wait(paths: Vec<String>) -> bool {
-    let hit = release(&paths);
+pub(crate) async fn release_wait(paths: &[String]) -> bool {
+    let hit = release(paths);
     if hit {
         let _ = run_on_main_thread(|| ()).await;
     }

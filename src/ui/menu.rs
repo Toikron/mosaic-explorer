@@ -143,6 +143,9 @@ struct Level {
 
 struct Menu {
     win: WinId,
+    /// Commands belong to the view that opened the menu. The popup's rows
+    /// are disposed on close, cancelling any tasks spawned under them.
+    owner: Owner,
     at: At,
     levels: Vec<Level>,
     /// The entry the mouse came to: after a pause its submenu opens, or others close; `aim_n` counts the moves.
@@ -300,7 +303,7 @@ pub(crate) fn show(win: WinId, at: At, items: Vec<Item>, o: Opts) {
     l.hover = if o.keys { l.items.iter().position(|i| i.checked).or_else(|| first_entry(&l.items)) } else { l.items.iter().position(|i| i.checked) };
     follow(&mut l, o.find);
     let find = o.find.then(|| (Field::default(), items));
-    MENU.with(|m| *m.borrow_mut() = Some(Menu { win, at, levels: vec![l], aim: None, aim_n: 0, find, bar: o.bar, restore, done: o.done, over: o.over }));
+    MENU.with(|m| *m.borrow_mut() = Some(Menu { win, owner: Owner::current(), at, levels: vec![l], aim: None, aim_n: 0, find, bar: o.bar, restore, done: o.done, over: o.over }));
     publish();
 }
 
@@ -313,12 +316,14 @@ pub(crate) fn close(act: Option<Rc<dyn Fn()>>) {
     } else {
         super::keys::menu_closed(m.win); // the list it was taken from
     }
-    if let Some(a) = act {
-        a();
-    }
-    if let Some(d) = m.done {
-        d();
-    }
+    m.owner.run(|| {
+        if let Some(a) = act {
+            a();
+        }
+        if let Some(d) = m.done {
+            d();
+        }
+    });
 }
 
 /// The entry `i` of level `k` picked: a submenu opens, a disabled entry does nothing, any other closes the menu
@@ -908,6 +913,37 @@ pub(crate) fn menu_strip(win: WinId) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_confirmation_survives_popup_disposal() {
+        use nsh_core::element::{create_root, RustCall, RustOp, ToJs};
+        use nsh_core::{ApproxTextEngine, Core, Op};
+
+        for n in [1, 3] {
+            let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+            core.apply(Op::Rust(RustOp {
+                call: 0,
+                run: RustCall::Op(Box::new(move |_| {
+                    let paths = (0..n).map(|i| format!("test-{i}.txt")).collect();
+                    let picked = Rc::new(std::cell::Cell::new(false));
+                    let flag = picked.clone();
+                    let item = Item::new("Delete", move || flag.set(true));
+                    let done = move || {
+                        assert!(picked.get());
+                        super::super::actions::delete(1, 1, paths, true);
+                    };
+                    show(1, At::Point { x: 0.0, y: 0.0, above: 0.0 }, vec![item], Opts { done: Some(Box::new(done)), ..Default::default() });
+                    let (popup, ()) = create_root(|| pick(0, 0));
+                    popup.dispose();
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .unwrap();
+            core.run_component_tasks();
+            // Inspect the queued confirmation without showing a dialog or touching files.
+            assert_eq!(core.take_main_thread_tasks().len(), 1);
+        }
+    }
 
     fn f(q: &str, caret: usize) -> Field {
         Field { q: q.into(), caret, anchor: caret }
