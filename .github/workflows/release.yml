@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.4.2; defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "v$cargoVer"
+          }
+          $ver = $tag -replace '^[vV]', ''
+          if ($ver -notmatch '^[0-9A-Za-z.\-]+$') {
+            throw "Invalid release tag: $tag"
+          }
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "Tag=$tag Version=$ver CargoVersion=$cargoVer"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prepare installer inputs and build MosaicSetup.exe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist\prev | Out-Null
+          Remove-Item dist\prev\*.bmp -ErrorAction SilentlyContinue
+          Copy-Item target\release\mosaic-wrapper.exe dist\mosaic-base.exe -Force
+
+          # Convert preset PNG icons to 24-bit BMP flattened on #f0f0f0 (no ImageMagick needed).
+          Add-Type -AssemblyName System.Drawing
+          $bg = [System.Drawing.Color]::FromArgb(255, 0xf0, 0xf0, 0xf0)
+          Get-ChildItem icons\presets\*-48.png | ForEach-Object {
+            $name = $_.Name -replace '-48\.png$', '.bmp'
+            $outPath = Join-Path (Resolve-Path dist\prev) $name
+            $src = [System.Drawing.Image]::FromFile($_.FullName)
+            try {
+              $bmp = New-Object System.Drawing.Bitmap($src.Width, $src.Height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+              try {
+                $g = [System.Drawing.Graphics]::FromImage($bmp)
+                try {
+                  $g.Clear($bg)
+                  $g.DrawImage($src, 0, 0, $src.Width, $src.Height)
+                } finally {
+                  $g.Dispose()
+                }
+                $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Bmp)
+              } finally {
+                $bmp.Dispose()
+              }
+            } finally {
+              $src.Dispose()
+            }
+          }
+
+          # Match installer version to the release tag.
+          $issPath = "installer\mosaic.iss"
+          $iss = Get-Content -Path $issPath -Raw
+          $iss = $iss -replace '#define Version "[^"]+"', "#define Version `"${{ steps.meta.outputs.version }}`""
+          [System.IO.File]::WriteAllText((Resolve-Path $issPath), $iss, [System.Text.UTF8Encoding]::new($false))
+
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup 6" }
+
+          & $iscc $issPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-Item dist\MosaicSetup.exe | Select-Object FullName, Length
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $title = "Mosaic Explorer $tag"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist\MosaicSetup.exe --clobber
+          } else {
+            gh release create $tag dist\MosaicSetup.exe --target "$env:GITHUB_SHA" --title $title --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
