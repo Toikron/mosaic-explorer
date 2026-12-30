@@ -28,6 +28,7 @@ pub(crate) struct LangTick(pub u64);
 enum Pick {
     Shell(u32),
     Rename,
+    Delete,
     Mine(Act),
 }
 
@@ -81,9 +82,9 @@ fn bg_extras(p: &state::Pane, pick: &Rc<Cell<Option<Pick>>>) -> Vec<Item> {
     ]
 }
 
-/// Explorer's menu as entries: picking one notes its command id (Rename: [`Pick::Rename`], which the list does
-/// itself).
-fn shell_entries(v: Vec<shell::MenuItem>, pick: &Rc<Cell<Option<Pick>>>) -> Vec<Item> {
+/// Explorer's menu as entries: picking one notes its command id (Rename, Delete, Cut and Copy on items are
+/// Mosaic's own so multi-folder selections, undo/history and preview release all work).
+fn shell_entries(v: Vec<shell::MenuItem>, bg: bool, pick: &Rc<Cell<Option<Pick>>>) -> Vec<Item> {
     tidy(
         v.into_iter()
             .map(|s| {
@@ -91,10 +92,20 @@ fn shell_entries(v: Vec<shell::MenuItem>, pick: &Rc<Cell<Option<Pick>>>) -> Vec<
                     return Item::sep();
                 }
                 let p = pick.clone();
-                let what = if s.verb.eq_ignore_ascii_case("rename") { Pick::Rename } else { Pick::Shell(s.id) };
+                let what = if !bg {
+                    match s.verb.to_ascii_lowercase().as_str() {
+                        "rename" => Pick::Rename,
+                        "delete" => Pick::Delete,
+                        "cut" => Pick::Mine(Act::Cut),
+                        "copy" => Pick::Mine(Act::Copy),
+                        _ => Pick::Shell(s.id),
+                    }
+                } else {
+                    Pick::Shell(s.id)
+                };
                 let mut it = Item::new(s.label, move || p.set(Some(what))).key(s.keys).checked(s.on).disabled(s.off).bold(s.bold).icon_bgra(s.w, s.h, &s.px);
                 if !s.sub.is_empty() {
-                    it.sub = shell_entries(s.sub, pick);
+                    it.sub = shell_entries(s.sub, bg, pick);
                     it.act = None;
                 }
                 it
@@ -158,7 +169,7 @@ fn explorer_menu(win: WinId, paths: Vec<String>, bg: bool, extras: Vec<Item>, pi
         let had = got.is_some();
         let mut news = Vec::new();
         verbless(got.as_deref().unwrap_or_default(), false, &mut news);
-        let items = merge(shell_entries(got.unwrap_or_default(), &pick), extras, bg);
+        let items = merge(shell_entries(got.unwrap_or_default(), bg, &pick), extras, bg);
         let p = pick.clone();
         let done = move || {
             let picked = p.take();
@@ -178,6 +189,10 @@ fn explorer_menu(win: WinId, paths: Vec<String>, bg: bool, extras: Vec<Item>, pi
             }
             match picked {
                 Some(Pick::Rename) => act(win, Act::Rename),
+                Some(Pick::Delete) => {
+                    let shift = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT as i32) } < 0;
+                    act(win, if shift { Act::DelNow } else { Act::Del });
+                }
                 Some(Pick::Mine(a)) => mine(win, a),
                 _ => {}
             }

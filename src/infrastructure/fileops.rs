@@ -52,12 +52,35 @@ fn shell_op(func: u32, from: &[u16], to: Option<&[u16]>, flags: u32) -> Result<(
     Ok(())
 }
 
+/// Remove duplicates and any path nested inside a folder that is already in `paths`, so deleting a folder
+/// together with files found inside it never fails on the already-gone child.
+fn prune_nested(paths: &[String]) -> Vec<String> {
+    let mut order: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
+    order.sort_by_key(|p| p.len());
+    let mut kept: Vec<String> = Vec::new();
+    let mut kept_prefixes: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in order {
+        let low = p.trim_end_matches('\\').to_lowercase();
+        if !seen.insert(low.clone()) {
+            continue;
+        }
+        if kept_prefixes.iter().any(|pref| low.starts_with(pref.as_str())) {
+            continue;
+        }
+        kept_prefixes.push(format!("{low}\\"));
+        kept.push(p.to_string());
+    }
+    kept
+}
+
 /// Delete every item in `paths` in a single shell operation: to the Recycle Bin with `recycle` (one undo group and
 /// one progress UI), else for good. UI-less and non-interactive: the caller asks first.
 pub fn delete_many(paths: &[String], recycle: bool) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
+    let paths = prune_nested(paths);
     wild(paths.iter().map(|p| p.as_str()))?;
     shell_op(FO_DELETE, &list(paths.iter().map(|p| p.as_str())), None, if recycle { FOF_ALLOWUNDO } else { 0 })
 }
@@ -164,6 +187,26 @@ pub fn restore(paths: &[String]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_nested_drops_children_and_duplicates_only() {
+        let v = vec![
+            r"C:\Users\A\Desktop\tequila-win64\tequila.exe".to_string(),
+            r"C:\Users\A\Desktop\tequila-win64 (1)\.tequila-install.lock".to_string(),
+            r"C:\Users\A\Desktop\tequila-win64".to_string(),
+            r"C:\Users\A\Desktop\tequila-win64 (1)".to_string(),
+            r"c:\users\a\desktop\tequila-win64".to_string(),
+            r"C:\Users\A\Downloads\tequila-win64.zip".to_string(),
+        ];
+        assert_eq!(
+            prune_nested(&v),
+            vec![
+                r"C:\Users\A\Desktop\tequila-win64",
+                r"C:\Users\A\Desktop\tequila-win64 (1)",
+                r"C:\Users\A\Downloads\tequila-win64.zip",
+            ]
+        );
+    }
 
     #[test]
     fn shell_errors_are_worded() {
