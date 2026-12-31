@@ -288,6 +288,15 @@ impl Matcher {
         }
     }
 
+    /// The folder of a plain `descendant:` query (nothing else in it): the index can answer that by marking
+    /// descendant folder records instead of rebuilding every entry's path.
+    pub fn only_descendant(&self) -> Option<&str> {
+        match &self.root {
+            Some(Expr::Pred(Pred::Descendant(t))) => Some(t),
+            _ => None,
+        }
+    }
+
     /// The folders of a query that is only `parent:` terms OR-ed together (Home): the index finds them by walking
     /// the tree instead of rebuilding every entry's path.
     pub fn only_parents(&self) -> Option<Vec<&str>> {

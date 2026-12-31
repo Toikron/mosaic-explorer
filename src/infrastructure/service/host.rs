@@ -7,12 +7,15 @@
 //! Reached only via the `--service` command-line branch, which the SCM uses to
 //! launch the installed service; a normal GUI launch never enters here.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
@@ -155,7 +158,71 @@ fn status(
 /// Service uptime (seconds) of the last search, for [`trim_when_idle`].
 static LAST_SEARCH: AtomicU64 = AtomicU64::new(0);
 /// Nobody searched for this long: the index's RAM goes back to Windows.
-const IDLE_TRIM_S: u64 = 30;
+/// Long enough that brief app switches don't page out a multi-million-file index.
+const IDLE_TRIM_S: u64 = 180;
+/// Cap on tracked cancellation slots (protects the service against hostile clients).
+const MAX_CANCEL_SLOTS: usize = 1024;
+
+/// Per-slot latest search sequence and cooperative cancel flag.
+#[derive(Default)]
+struct SearchSlots {
+    map: HashMap<u64, (u64, Arc<AtomicBool>)>,
+}
+
+impl SearchSlots {
+    /// Register `(slot, seq)` with `flag`. Returns `false` if this sequence is already
+    /// stale or pre-cancelled; otherwise cancels any older in-flight search on the same slot.
+    fn begin(&mut self, slot: u64, seq: u64, flag: Arc<AtomicBool>) -> bool {
+        if let Some((cur, old)) = self.map.get(&slot) {
+            if *cur > seq || (*cur == seq && old.load(Ordering::Acquire)) {
+                return false;
+            }
+            old.store(true, Ordering::Release);
+        }
+        if self.map.len() >= MAX_CANCEL_SLOTS && !self.map.contains_key(&slot) {
+            self.map.retain(|_, (_, f)| !f.load(Ordering::Relaxed));
+            if self.map.len() >= MAX_CANCEL_SLOTS {
+                if let Some(&victim) = self.map.keys().next() {
+                    self.map.remove(&victim);
+                }
+            }
+        }
+        self.map.insert(slot, (seq, flag));
+        true
+    }
+
+    /// Cancel any search on `slot` with sequence `<= seq`.
+    fn cancel(&mut self, slot: u64, seq: u64) {
+        if let Some((cur, flag)) = self.map.get(&slot) {
+            if *cur <= seq {
+                flag.store(true, Ordering::Release);
+                if *cur < seq {
+                    let f = Arc::new(AtomicBool::new(true));
+                    self.map.insert(slot, (seq, f));
+                }
+            }
+            return;
+        }
+        if self.map.len() >= MAX_CANCEL_SLOTS {
+            self.map.retain(|_, (_, f)| !f.load(Ordering::Relaxed));
+        }
+        if self.map.len() < MAX_CANCEL_SLOTS {
+            self.map.insert(slot, (seq, Arc::new(AtomicBool::new(true))));
+        }
+    }
+
+    /// Clear `slot` after `seq` completes (only if no newer sequence replaced it).
+    fn finish(&mut self, slot: u64, seq: u64) {
+        if self.map.get(&slot).is_some_and(|(cur, _)| *cur == seq) {
+            self.map.remove(&slot);
+        }
+    }
+}
+
+fn search_slots() -> &'static Mutex<SearchSlots> {
+    static SLOTS: OnceLock<Mutex<SearchSlots>> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
 /// A rebuild only this long after the service started.
 const REBUILD_GAP_S: u64 = 600;
 
@@ -242,19 +309,22 @@ fn serve(indexer: Arc<Indexer>) -> Result<(), String> {
 }
 
 /// Serve one request under a deadline: a watchdog cancels the connection's
-/// blocking I/O if the handler hasn't finished within [`REQUEST_TIMEOUT`], so a
-/// peer that connects and never sends (or never reads) a full frame can't pin
-/// the handler thread and its inflight slot.
+/// blocking I/O AND cooperatively cancels the in-flight search if the handler
+/// hasn't finished within [`REQUEST_TIMEOUT`], so a stalled or abandoned query
+/// stops burning CPU instead of starving newer searches.
 fn serve_connection(mut conn: PipeConnection, indexer: &Indexer, timeout: Duration) {
     let canceller = conn.canceller();
+    let req_cancel = Arc::new(AtomicBool::new(false));
+    let watchdog_cancel = req_cancel.clone();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let watchdog = thread::spawn(move || {
         if done_rx.recv_timeout(timeout).is_err() {
+            watchdog_cancel.store(true, Ordering::Release);
             canceller.cancel();
         }
     });
 
-    let _ = handle_connection(&mut conn, indexer);
+    let _ = handle_connection(&mut conn, indexer, &req_cancel);
 
     // Signal completion, then join the watchdog BEFORE `conn` drops so the
     // canceller can never touch a closed (and possibly reused) handle.
@@ -265,7 +335,7 @@ fn serve_connection(mut conn: PipeConnection, indexer: &Indexer, timeout: Durati
 /// Serve exactly one request on a connection. A malformed request is answered
 /// with [`Response::Error`] (so the client sees a clear failure rather than a
 /// dropped pipe) and the connection then closes.
-fn handle_connection(conn: &mut PipeConnection, indexer: &Indexer) -> std::io::Result<()> {
+fn handle_connection(conn: &mut PipeConnection, indexer: &Indexer, req_cancel: &Arc<AtomicBool>) -> std::io::Result<()> {
     let request = match read_frame::<_, Request>(conn, MAX_REQUEST) {
         Ok(req) => req,
         Err(e) => {
@@ -277,7 +347,22 @@ fn handle_connection(conn: &mut PipeConnection, indexer: &Indexer) -> std::io::R
         Request::Search(mut options) => {
             LAST_SEARCH.store(uptime_s(), Ordering::Relaxed);
             options.limit = options.limit.min(MAX_SERVICE_HITS);
-            Response::Search(indexer.catalog().read().search(&options))
+            Response::Search(indexer.catalog().read().search_cancellable(&options, Some(req_cancel)))
+        }
+        Request::SearchSlot { mut options, slot, seq } => {
+            LAST_SEARCH.store(uptime_s(), Ordering::Relaxed);
+            options.limit = options.limit.min(MAX_SERVICE_HITS);
+            if !search_slots().lock().begin(slot, seq, req_cancel.clone()) {
+                Response::Search(crate::application::index::SearchResult::cancelled(0))
+            } else {
+                let res = indexer.catalog().read().search_cancellable(&options, Some(req_cancel));
+                search_slots().lock().finish(slot, seq);
+                Response::Search(res)
+            }
+        }
+        Request::Cancel { slot, seq } => {
+            search_slots().lock().cancel(slot, seq);
+            Response::Pong { protocol_version: PROTOCOL_VERSION }
         }
         Request::Content { query, limit } => {
             LAST_SEARCH.store(uptime_s(), Ordering::Relaxed);
@@ -338,5 +423,35 @@ mod tests {
         let client = connect(&name, Duration::from_secs(2)).expect("connect");
         server.join().expect("server thread");
         drop(client);
+    }
+
+    #[test]
+    fn search_slots_cancel_older_and_reject_stale() {
+        let mut slots = SearchSlots::default();
+        let f1 = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::new(AtomicBool::new(false));
+        assert!(slots.begin(1, 10, f1.clone()));
+        assert!(!f1.load(Ordering::Relaxed));
+
+        // Newer seq cancels the older one.
+        assert!(slots.begin(1, 11, f2.clone()));
+        assert!(f1.load(Ordering::Relaxed));
+        assert!(!f2.load(Ordering::Relaxed));
+
+        // Stale seq arriving late is rejected immediately.
+        let f_stale = Arc::new(AtomicBool::new(false));
+        assert!(!slots.begin(1, 9, f_stale));
+
+        // Explicit cancel cancels active seq.
+        slots.cancel(1, 11);
+        assert!(f2.load(Ordering::Relaxed));
+
+        // Early cancel rejects matching seq when it arrives.
+        slots.cancel(2, 5);
+        assert!(!slots.begin(2, 5, Arc::new(AtomicBool::new(false))));
+        assert!(slots.begin(2, 6, Arc::new(AtomicBool::new(false))));
+
+        slots.finish(2, 6);
+        assert!(!slots.map.contains_key(&2));
     }
 }

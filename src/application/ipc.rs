@@ -17,13 +17,18 @@ pub const PIPE_NAME: &str = r"\\.\pipe\AllTheThings";
 /// Bumped on any incompatible wire change. A client that gets a different
 /// version from `Pong` falls back to in-process indexing rather than risk
 /// misparsing a mismatched service from an in-flight auto-update.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// A request from the GUI to the service.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// Run a search and return ranked hits.
     Search(SearchOptions),
+    /// Run a search tied to a client-chosen cancellation slot and sequence number.
+    /// A newer `seq` on the same `slot` (or a [`Request::Cancel`]) cooperatively cancels the older search.
+    SearchSlot { options: SearchOptions, slot: u64, seq: u64 },
+    /// Cooperatively cancel any running search on `slot` with sequence `<= seq`.
+    Cancel { slot: u64, seq: u64 },
     /// Fetch the indexer's status snapshot.
     Status,
     /// Liveness + version probe used to decide whether to use the service.
@@ -68,6 +73,26 @@ mod tests {
             Request::Search(o) => assert_eq!(o.query, "foo bar"),
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn search_slot_and_cancel_roundtrip() {
+        let req = Request::SearchSlot {
+            options: SearchOptions {
+                query: "png".into(),
+                ..SearchOptions::default()
+            },
+            slot: 42,
+            seq: 7,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Request::SearchSlot { slot: 42, seq: 7, .. }));
+
+        let cancel = Request::Cancel { slot: 42, seq: 7 };
+        let json = serde_json::to_string(&cancel).unwrap();
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Request::Cancel { slot: 42, seq: 7 }));
     }
 
     #[test]

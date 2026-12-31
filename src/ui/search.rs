@@ -4,16 +4,17 @@
 //! same pane supersedes an older one still running.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 
 use super::state::{self, PaneId};
 use crate::application::status::IndexStatus;
-use crate::backend::SearchBackend;
-use crate::{ext_of, find, type_cache, SearchArgs};
+use crate::backend::{SearchBackend, SearchHandle};
+use crate::{ext_of, find, find_slot, type_cache, SearchArgs};
 
 pub(crate) const PG: usize = 100;
 const KEEP: usize = 60;
@@ -71,7 +72,9 @@ struct Pages {
     matches: usize,
     groups: Groups,
     /// Pages asked for on a thread (`row_shown`), not here yet.
-    pending: std::collections::HashSet<usize>,
+    pending: HashSet<usize>,
+    /// Pages that came back empty/failed for the current result, so we don't retry them in a tight loop.
+    failed: HashSet<usize>,
 }
 thread_local!(static PAGES: RefCell<HashMap<PaneId, Pages>> = RefCell::new(HashMap::new()));
 
@@ -114,15 +117,67 @@ struct Live {
     meta_gen: usize,
     /// A typed search waits for its start (`T_TYPE`).
     typing: bool,
+    /// The main search currently running `(seq, started_at)`. `poll_view` waits it out so it
+    /// never livelocks by superseding an in-flight user search/sort.
+    in_flight: Option<(u64, Instant)>,
+    /// Cooperative cancel token for the active main search.
+    cancel: Option<Arc<AtomicBool>>,
+    /// Cooperative cancel token shared by in-flight page fetches of the current result.
+    page_cancel: Option<Arc<AtomicBool>>,
 }
 impl Default for Live {
     fn default() -> Self {
-        Live { fresh: false, cost: Duration::ZERO, at: Instant::now(), poll_y: 0.0, meta_gen: 0, typing: false }
+        Live {
+            fresh: false,
+            cost: Duration::ZERO,
+            at: Instant::now(),
+            poll_y: 0.0,
+            meta_gen: 0,
+            typing: false,
+            in_flight: None,
+            cancel: None,
+            page_cancel: None,
+        }
     }
 }
 thread_local!(static LIVE: RefCell<HashMap<PaneId, Live>> = RefCell::new(HashMap::new()));
 fn live<R>(id: PaneId, f: impl FnOnce(&mut Live) -> R) -> R {
     LIVE.with(|l| f(l.borrow_mut().entry(id).or_default()))
+}
+
+fn pane_slot(id: PaneId, page: bool) -> u64 {
+    ((std::process::id() as u64) << 32) | ((id as u64) << 1) | u64::from(page)
+}
+
+fn cancel_service_slot(slot: u64, seq: u64) {
+    if matches!(backend().handle(), SearchHandle::Service(_)) {
+        std::thread::spawn(move || {
+            backend().handle().cancel(slot, seq);
+        });
+    }
+}
+
+fn cancel_main(id: PaneId) {
+    let prev = live(id, |l| (l.cancel.take(), l.in_flight.take()));
+    if let Some(flag) = prev.0 {
+        flag.store(true, Ordering::Release);
+    }
+    if let Some((old_seq, _)) = prev.1 {
+        cancel_service_slot(pane_slot(id, false), old_seq);
+    }
+}
+
+fn reset_page_cancel(id: PaneId) -> Arc<AtomicBool> {
+    let next = Arc::new(AtomicBool::new(false));
+    let old = live(id, |l| l.page_cancel.replace(next.clone()));
+    if let Some(flag) = old {
+        flag.store(true, Ordering::Release);
+    }
+    next
+}
+
+fn current_page_cancel(id: PaneId) -> Arc<AtomicBool> {
+    live(id, |l| l.page_cancel.get_or_insert_with(|| Arc::new(AtomicBool::new(false))).clone())
 }
 
 /// Search pane `id` again with its current arguments, `delay_ms` from now unless a newer call comes first.
@@ -133,27 +188,44 @@ pub(crate) fn run(id: PaneId, delay_ms: u64, keep: bool) {
     }
     let seq = seq_of(id) + 1;
     state::update_result(id, |r| r.seq = seq);
+    cancel_main(id);
+    if !keep {
+        reset_page_cancel(id);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
     live(id, |l| {
         l.fresh |= !keep;
         l.typing = delay_ms > 0;
-        if keep {
-            l.at = Instant::now(); // `done` turns it into the refresh's cost, then its finish
-        }
+        l.in_flight = Some((seq, Instant::now()));
+        l.cancel = Some(cancel.clone());
+        l.at = Instant::now(); // keeps `poll_view` from superseding an active user search or sort
     });
     spawn(async move {
         if delay_ms > 0 {
             timer(Duration::from_millis(delay_ms)).await;
-            if seq_of(id) != seq {
+            if seq_of(id) != seq || cancel.load(Ordering::Relaxed) {
                 return;
             }
         }
         live(id, |l| l.typing = false);
         super::tabs_follow::ran(id, keep); // synced browsing (`navsync`)
-        let Some(p) = state::pane_untracked(id) else { return };
+        let Some(p) = state::pane_untracked(id) else {
+            live(id, |l| {
+                if l.in_flight.is_some_and(|(s, _)| s == seq) {
+                    l.in_flight = None;
+                    l.cancel = None;
+                }
+            });
+            return;
+        };
         // a new listing in Windows view: its folder's own view and sort
         if !keep && state::store().with_untracked(|s| s.prefs.windows) {
             let (g, s) = view_for(&p.args.q);
             shape(id, g, s);
+            if seq_of(id) != seq || cancel.load(Ordering::Relaxed) {
+                return;
+            }
             if let Some((by, desc)) = sort_for(&p.args.q) {
                 state::update_pane(id, |p| (p.args.sort, p.args.dir) = (by, if desc { "desc" } else { "asc" }.into()));
             }
@@ -167,19 +239,31 @@ pub(crate) fn run(id: PaneId, delay_ms: u64, keep: bool) {
         });
         let a = scoped(id, &p.args);
         let q = a.clone();
+        let slot = pane_slot(id, false);
         let grouping = !p.grid && state::store().with_untracked(|s| s.prefs.grouped) && crate::support::GROUPS.contains(&p.args.sort.as_str());
-        let Ok((r, st, groups)) = blocking(move || {
-            let r = find(&q, 0, PG, &backend().handle());
+        let res = blocking(move || {
+            let r = find_slot(&q, 0, PG, &backend().handle(), Some(&cancel_bg), Some((slot, seq)));
+            if r.cancelled || cancel_bg.load(Ordering::Relaxed) {
+                return None;
+            }
             let groups = if grouping { group_starts(&q, r.total) } else { Vec::new() };
-            (r, backend().status(), groups)
+            Some((r, backend().status(), groups))
         })
-        .await
-        else {
+        .await;
+        if seq_of(id) != seq {
+            return; // superseded; newer search owns `in_flight` and `busy`
+        }
+        live(id, |l| {
+            if l.in_flight.is_some_and(|(s, _)| s == seq) {
+                l.in_flight = None;
+                l.cancel = None;
+            }
+            l.at = Instant::now();
+        });
+        let Ok(Some((r, st, groups))) = res else {
+            state::update_result(id, |s| s.busy = None);
             return;
         };
-        if seq_of(id) != seq {
-            return; // superseded
-        }
         done(id, a, r, st, Groups::new(groups));
     });
 }
@@ -225,15 +309,29 @@ fn head_row(label: &str, n: usize) -> Row {
 /// Page `k` of a search's rows: its items, with Group by's headings among them (`ensure`). Empty when the result
 /// changed under it.
 fn page_rows(a: &SearchArgs, g: &Groups, matches: usize, k: usize) -> Vec<Row> {
+    page_rows_cancellable(a, g, matches, k, None)
+}
+
+fn page_rows_cancellable(a: &SearchArgs, g: &Groups, matches: usize, k: usize, cancel: Option<&AtomicBool>) -> Vec<Row> {
     if g.starts.is_empty() {
-        return find(a, k * PG, PG, &backend().handle()).hits.into_iter().map(row).collect();
+        let r = find_slot(a, k * PG, PG, &backend().handle(), cancel, None);
+        if r.cancelled {
+            return Vec::new();
+        }
+        return r.hits.into_iter().map(row).collect();
     }
     let (lo, hi) = (k * PG, ((k + 1) * PG).min(matches));
     if lo >= hi {
         return Vec::new();
     }
     let mut hits = match crate::support::back_range(&g.heads, lo, hi - 1) {
-        Some((a0, b0)) => find(a, a0, b0 + 1 - a0, &backend().handle()).hits.into_iter(),
+        Some((a0, b0)) => {
+            let r = find_slot(a, a0, b0 + 1 - a0, &backend().handle(), cancel, None);
+            if r.cancelled {
+                return Vec::new();
+            }
+            r.hits.into_iter()
+        }
         None => Vec::new().into_iter(),
     };
     let total = matches - g.starts.len();
@@ -299,8 +397,9 @@ fn done(id: PaneId, a: SearchArgs, r: crate::application::SearchResult, st: Inde
     let fresh = live(id, |l| {
         let f = std::mem::take(&mut l.fresh);
         if !f {
-            (l.cost, l.at) = (l.at.elapsed(), Instant::now());
+            l.cost = l.at.elapsed();
         }
+        l.at = Instant::now();
         f
     });
     set_index(&st);
@@ -448,6 +547,8 @@ pub(crate) fn set_query(id: PaneId, q: &str) {
 
 /// Forget pane `id`'s rows (the pane is gone).
 pub(crate) fn drop_pane(id: PaneId) {
+    cancel_main(id);
+    reset_page_cancel(id);
     PAGES.with(|p| p.borrow_mut().remove(&id));
     LIVE.with(|l| l.borrow_mut().remove(&id));
     super::tabs_follow::forget(id);
@@ -527,7 +628,7 @@ pub(crate) fn row_shown(id: PaneId, i: usize) -> Option<Row> {
         if let Some(r) = p.pages.get(&k) {
             return Some(Ok(r.get(i % PG).cloned()));
         }
-        if !p.pending.insert(k) {
+        if p.failed.contains(&k) || !p.pending.insert(k) {
             return Some(Ok(None));
         }
         p.args.clone().map(|a| Err((a, p.groups.clone(), p.matches)))
@@ -535,26 +636,36 @@ pub(crate) fn row_shown(id: PaneId, i: usize) -> Option<Row> {
     match ask {
         Some(Ok(r)) => r,
         Some(Err((a, g, m))) => {
-            fetch_page(id, k, a, g, m);
+            fetch_page(id, k, a, g, m, false);
             None
         }
         None => None,
     }
 }
 
-fn fetch_page(id: PaneId, k: usize, a: SearchArgs, g: Groups, matches: usize) {
+fn fetch_page(id: PaneId, k: usize, a: SearchArgs, g: Groups, matches: usize, prefetch: bool) {
+    let cancel = current_page_cancel(id);
     Owner::detached().run(|| {
         spawn(async move {
-            // a page scrolled past at once (a thumb dragged) is not asked for
-            timer(Duration::from_millis(30)).await;
-            let wanted = super::pane::shown_range(id).is_some_and(|r| r.start <= (k + 1) * PG && k * PG <= r.end);
+            // Brief coalesce so pages dragged straight past aren't requested, without adding visible lag.
+            if !prefetch {
+                timer(Duration::from_millis(10)).await;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                PAGES.with(|all| all.borrow_mut().get_mut(&id).map(|p| p.pending.remove(&k)));
+                return;
+            }
+            let wanted = prefetch
+                || super::pane::shown_range(id).is_some_and(|r| r.start <= (k + 1) * PG && k * PG <= r.end + PG);
             let same = PAGES.with(|all| all.borrow().get(&id).is_some_and(|p| p.args.as_ref() == Some(&a)));
             if !wanted || !same {
                 PAGES.with(|all| all.borrow_mut().get_mut(&id).map(|p| p.pending.remove(&k)));
                 return;
             }
             let q = a.clone();
-            let Ok(rows) = blocking(move || page_rows(&q, &g, matches, k)).await else {
+            let g_bg = g.clone();
+            let cancel_bg = cancel.clone();
+            let Ok(rows) = blocking(move || page_rows_cancellable(&q, &g_bg, matches, k, Some(&cancel_bg))).await else {
                 PAGES.with(|all| all.borrow_mut().get_mut(&id).map(|p| p.pending.remove(&k)));
                 return;
             };
@@ -562,8 +673,12 @@ fn fetch_page(id: PaneId, k: usize, a: SearchArgs, g: Groups, matches: usize) {
                 let mut all = all.borrow_mut();
                 let Some(p) = all.get_mut(&id) else { return false };
                 p.pending.remove(&k);
-                // a newer search since: its own pages
-                if p.args.as_ref() != Some(&a) || rows.is_empty() {
+                // a newer search since, or cancelled: leave it untouched
+                if p.args.as_ref() != Some(&a) || cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if rows.is_empty() {
+                    p.failed.insert(k);
                     return false;
                 }
                 p.pages.insert(k, rows);
@@ -577,6 +692,25 @@ fn fetch_page(id: PaneId, k: usize, a: SearchArgs, g: Groups, matches: usize) {
             });
             if got {
                 state::update_result(id, |r| r.gen += 1);
+                // Warm the next page ahead of scrolling so large lists glide without blank frames.
+                if !prefetch && (k + 1) * PG < matches {
+                    let next_k = k + 1;
+                    let should_prefetch = PAGES.with(|all| {
+                        let mut all = all.borrow_mut();
+                        let Some(p) = all.get_mut(&id) else { return false };
+                        if p.args.as_ref() != Some(&a)
+                            || p.pages.contains_key(&next_k)
+                            || p.failed.contains(&next_k)
+                            || !p.pending.insert(next_k)
+                        {
+                            return false;
+                        }
+                        true
+                    });
+                    if should_prefetch {
+                        fetch_page(id, next_k, a, g, matches, true);
+                    }
+                }
             }
         })
     });
@@ -866,14 +1000,15 @@ fn poll_view(id: PaneId, count: usize, changes: u64) {
     // Re-ranking millions of entries costs a core for about a second, and a busy disk changes the index all the
     // time: never while scrolling, and no more often than 8x the cost of the last refresh (2 s at least).
     let y = state::list_untracked(id).y;
-    let (scrolling, gap, due, typing) = live(id, |l| {
+    let (scrolling, gap, due, typing, busy_in_flight) = live(id, |l| {
         let scrolling = y != l.poll_y;
         l.poll_y = y;
         let gap = if FAST.get().is_some() { l.cost } else { (l.cost * 8).max(Duration::from_secs(2)) };
-        (scrolling, gap, l.at.elapsed() >= gap, l.typing)
+        let busy_in_flight = l.in_flight.is_some_and(|(_, started)| started.elapsed() < Duration::from_secs(15));
+        (scrolling, gap, l.at.elapsed() >= gap, l.typing, busy_in_flight)
     });
     let _ = gap;
-    if (count != res.0 || changes != res.1 || meta) && !typing && !super::pane::pressed(id) && !scrolling && due {
+    if (count != res.0 || changes != res.1 || meta) && !typing && !busy_in_flight && !super::pane::pressed(id) && !scrolling && due {
         live(id, |l| l.meta_gen = crate::metadata::generation());
         state::update_result(id, |r| (r.objects, r.changes) = (count, changes)); // `done` skips a result that's the same as before
         run(id, 0, true);

@@ -11,6 +11,7 @@
 //! locally — a mid-session switch would surprise the user with a stale or
 //! differently-scoped index.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -43,6 +44,29 @@ impl SearchHandle {
         match self {
             SearchHandle::Service(client) => client.search(options),
             SearchHandle::Local(catalog) => catalog.read().search(options),
+        }
+    }
+
+    /// Run a search that can be cooperatively cancelled either by `cancel` (in-process)
+    /// or by a newer search / `cancel()` call on the same `(slot, seq)` in the service.
+    pub fn search_slot(&self, options: &SearchOptions, slot: Option<(u64, u64)>, cancel: Option<&AtomicBool>) -> SearchResult {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return SearchResult::cancelled(0);
+        }
+        match self {
+            SearchHandle::Service(client) => match slot {
+                Some((s, seq)) => client.search_slot(options, s, seq),
+                None => client.search(options),
+            },
+            SearchHandle::Local(catalog) => catalog.read().search_cancellable(options, cancel),
+        }
+    }
+
+    /// Ask the backend service to cancel any search on `slot` with sequence `<= seq`.
+    /// For [`SearchHandle::Local`], the caller's `AtomicBool` already handles cancellation.
+    pub fn cancel(&self, slot: u64, seq: u64) {
+        if let SearchHandle::Service(client) = self {
+            client.cancel(slot, seq);
         }
     }
 

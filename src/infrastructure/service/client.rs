@@ -35,7 +35,22 @@ impl ServiceClient {
     /// [`SearchResult`] carrying the error, so the UI degrades visibly instead
     /// of silently falling back to a different (local) index mid-session.
     pub fn search(&self, options: &SearchOptions) -> SearchResult {
-        match self.exchange(&Request::Search(options.clone())) {
+        self.search_request(&Request::Search(options.clone()))
+    }
+
+    /// Run a cancellable search tied to `(slot, seq)` via the service.
+    pub fn search_slot(&self, options: &SearchOptions, slot: u64, seq: u64) -> SearchResult {
+        self.search_request(&Request::SearchSlot { options: options.clone(), slot, seq })
+    }
+
+    /// Ask the service to cancel any search on `slot` with sequence `<= seq`.
+    /// Best-effort and never blocks the caller on errors.
+    pub fn cancel(&self, slot: u64, seq: u64) {
+        let _ = self.exchange(&Request::Cancel { slot, seq });
+    }
+
+    fn search_request(&self, request: &Request) -> SearchResult {
+        match self.exchange(request) {
             Ok(Response::Search(result)) => result,
             Ok(Response::Error(message)) => SearchResult::error(message, 0),
             Ok(_) => SearchResult::error("unexpected response from service".into(), 0),

@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -257,6 +257,9 @@ pub struct SearchResult {
     /// folder changed), so the GUI can keep what it shows. `None` for other searches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<u64>,
+    /// True when superseded by a newer search or cancelled before finishing.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 impl SearchResult {
@@ -264,6 +267,14 @@ impl SearchResult {
         Self {
             took_ms,
             error: Some(message),
+            ..Self::default()
+        }
+    }
+
+    pub fn cancelled(took_ms: u128) -> Self {
+        Self {
+            took_ms,
+            cancelled: true,
             ..Self::default()
         }
     }
@@ -610,10 +621,10 @@ impl SearchIndex {
         })
     }
 
-    /// The folders a plain folder listing (`child:`, or Home's `parent:` terms) shows the contents of; `None` for
-    /// any other search, or when one of them isn't there.
+    /// The folders a plain folder listing (`child:`, `descendant:`, or Home's `parent:` terms) shows the contents
+    /// of; `None` for any other search, or when one of them isn't there.
     pub fn listing_dirs(&self, matcher: &Matcher) -> Option<Vec<u32>> {
-        if let Some(t) = matcher.only_child() {
+        if let Some(t) = matcher.only_child().or_else(|| matcher.only_descendant()) {
             return self.dir_record(t, false).map(|d| vec![d]);
         }
         matcher.only_parents()?.into_iter().map(|t| self.dir_record(t, true)).collect()
@@ -865,90 +876,273 @@ impl SearchIndex {
             error: None,
             capped: false,
             stamp: None,
+            cancelled: false,
         }
     }
 
     /// Every match as entry positions in final display order (sort, grouping and
     /// direction applied). Cheap to page through: see `Catalog`'s view cache.
     pub fn ranked(&self, opts: &SearchOptions, matcher: &Matcher) -> Vec<u32> {
+        self.ranked_cancellable(opts, matcher, None).unwrap_or_default()
+    }
+
+    /// Build a memoized table marking every folder record strictly under (or equal to) `root_dir`:
+    /// `1` = inside `root_dir`, `2` = outside, `0` = unknown. Avoids reconstructing paths for every entry
+    /// on `descendant:` queries (including scoped tabs).
+    fn descendant_mask(&self, root_dir: u32) -> Vec<u8> {
+        let max_rec = self.first.len();
+        let mut state = vec![0u8; max_rec];
+        if (root_dir as usize) < max_rec {
+            state[root_dir as usize] = 1;
+        }
+        if (ROOT_RECORD as usize) < max_rec && root_dir != ROOT_RECORD {
+            state[ROOT_RECORD as usize] = 2;
+        }
+        let mut walked: Vec<u32> = Vec::with_capacity(32);
+        for r in &self.recs {
+            if r.record == NONE || !r.is_dir() {
+                continue;
+            }
+            let rec = r.record as usize;
+            if rec >= max_rec || state[rec] != 0 {
+                continue;
+            }
+            walked.clear();
+            let mut cur = r.record;
+            let verdict = loop {
+                let c = cur as usize;
+                if c >= max_rec {
+                    break 2;
+                }
+                let s = state[c];
+                if s != 0 {
+                    break s;
+                }
+                walked.push(cur);
+                if walked.len() > MAX_PATH_DEPTH {
+                    break 2;
+                }
+                let p = self.first[c];
+                if p == NONE {
+                    break 2;
+                }
+                cur = self.recs[p as usize].parent;
+            };
+            for &w in &walked {
+                state[w as usize] = verdict;
+            }
+        }
+        state
+    }
+
+    /// Like [`Self::ranked`], but cooperatively aborts and returns `None` when `cancel` becomes `true`.
+    pub fn ranked_cancellable(&self, opts: &SearchOptions, matcher: &Matcher, cancel: Option<&AtomicBool>) -> Option<Vec<u32>> {
+        self.ranked_with_dirs(opts, matcher, cancel).map(|(ord, _)| ord)
+    }
+
+    /// Like [`Self::ranked_cancellable`], also returning how many leading entries are `folder_like`
+    /// (when `opts.folders_first` is enabled; `0` otherwise).
+    pub(crate) fn ranked_with_dirs(&self, opts: &SearchOptions, matcher: &Matcher, cancel: Option<&AtomicBool>) -> Option<(Vec<u32>, usize)> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        if cancelled() {
+            return None;
+        }
         let all = matcher.matches_all();
         let shown = |r: &Rec| shown(r, opts);
-        // a plain folder listing: compare parent record numbers instead of rebuilding every path
+        // Plain folder/subtree listings: compare parent record numbers instead of rebuilding every path,
+        // and return empty immediately when the target folder is not on this volume.
         let child_of = matcher.only_child().map(|t| self.dir_record(t, false));
+        if matches!(child_of, Some(None)) {
+            return Some((Vec::new(), 0));
+        }
+        let desc_of = matcher.only_descendant().map(|t| self.dir_record(t, false));
+        if matches!(desc_of, Some(None)) {
+            return Some((Vec::new(), 0));
+        }
         let folders: Option<Vec<u32>> = matcher.only_parents().map(|ts| ts.into_iter().filter_map(|t| self.dir_record(t, true)).collect());
+        if matches!(&folders, Some(set) if set.is_empty()) {
+            return Some((Vec::new(), 0));
+        }
+        if cancelled() {
+            return None;
+        }
+        let desc_mask = desc_of.flatten().map(|dir| (dir, self.descendant_mask(dir)));
         // Matched in one pass in entry order: records and names are read sequentially (the name order hops at
         // random through 100+ MB), and neighbours mostly share a folder, so a path search builds each folder's path
         // once per chunk. 0 = no match, 1 = match, 2 = a folder (or folder shortcut) when grouping folders first.
         const CHUNK: usize = 8192;
         let ff = opts.folders_first;
         let mut flags = vec![0u8; self.recs.len()];
+        let aborted = AtomicBool::new(false);
         flags.par_chunks_mut(CHUNK).enumerate().for_each(|(c, out)| {
+            if aborted.load(Ordering::Relaxed) || cancelled() {
+                aborted.store(true, Ordering::Relaxed);
+                return;
+            }
             let mut scratch = PathScratch::default();
             for (k, o) in out.iter_mut().enumerate() {
                 let i = c * CHUNK + k;
                 let r = &self.recs[i];
                 let hit = r.record != NONE
                     && shown(r)
-                    && match (&folders, child_of) {
-                        (Some(set), _) => set.contains(&r.record),
-                        (None, Some(dir)) => dir == Some(r.parent),
-                        (None, None) => all || self.entry_matches(i, matcher, &mut scratch),
+                    && match (&folders, child_of, &desc_mask) {
+                        (Some(set), _, _) => set.contains(&r.record),
+                        (None, Some(dir), _) => dir == Some(r.parent),
+                        (None, None, Some((root_dir, mask))) => {
+                            r.record != *root_dir && mask.get(r.parent as usize).copied() == Some(1)
+                        }
+                        (None, None, None) => all || self.entry_matches(i, matcher, &mut scratch),
                     };
                 if hit {
                     *o = if ff && self.folder_like(i) { 2 } else { 1 };
                 }
             }
         });
+        if aborted.load(Ordering::Relaxed) || cancelled() {
+            return None;
+        }
         let keep = |i: u32| flags[i as usize] != 0;
         let (sort, asc) = (opts.sort, opts.ascending);
-        let mut m: Vec<u32>;
         if matches!(sort, SortKey::Name) {
             // Name order without a full sort: filter the presorted view, then slot in the (small) sorted tail.
-            m = (0..self.sorted as u32).into_par_iter().filter(|&i| keep(i)).collect();
+            let mut m: Vec<u32> = (0..self.sorted as u32).into_par_iter().filter(|&i| keep(i)).collect();
             let mut tail: Vec<u32> = (self.sorted as u32..self.recs.len() as u32).into_par_iter().filter(|&i| keep(i)).collect();
             tail.par_sort_unstable_by(|&a, &b| name_cmp(self.lower(a as usize), self.lower(b as usize)));
+            if cancelled() {
+                return None;
+            }
             m = self.merge_by_name(m, tail);
-        } else {
-            m = (0..self.recs.len() as u32).into_par_iter().filter(|&i| keep(i)).collect();
+            if !asc {
+                m.reverse();
+            }
+            if ff {
+                let mut dirs: Vec<u32> = m.par_iter().copied().filter(|&i| flags[i as usize] == 2).collect();
+                let dir_count = dirs.len();
+                dirs.par_extend(m.par_iter().copied().filter(|&i| flags[i as usize] == 1));
+                return Some((dirs, dir_count));
+            }
+            return Some((m, 0));
         }
-        if matches!(sort, SortKey::Name) {
-        } else if matches!(sort, SortKey::Path) {
-            // Key on a case-folded path so ordering matches the case-insensitive Name
-            // column (and Everything/Explorer). Fold once per entry, not per comparison.
-            let mut keyed: Vec<(u32, String)> = m.par_iter().map(|&i| (i, self.build_path(i as usize, true))).collect();
-            keyed.par_sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            m = keyed.into_iter().map(|k| k.0).collect();
+
+        // For non-Name sorts, split folders and files BEFORE sorting when `folders_first` is enabled,
+        // avoiding a redundant rescan of `flags` and allowing both groups to sort in parallel.
+        let (m, dir_count): (Vec<u32>, usize) = if matches!(sort, SortKey::Path) {
+            let build_paths = |want_flag: u8| -> Option<Vec<(String, u32)>> {
+                let idxs: Vec<u32> = if want_flag == 0 {
+                    (0..self.recs.len() as u32).into_par_iter().filter(|&i| keep(i)).collect()
+                } else {
+                    (0..self.recs.len() as u32).into_par_iter().filter(|&i| flags[i as usize] == want_flag).collect()
+                };
+                if cancelled() {
+                    return None;
+                }
+                let out_aborted = AtomicBool::new(false);
+                let mut keyed: Vec<(String, u32)> = idxs
+                    .par_chunks(CHUNK)
+                    .flat_map_iter(|chunk| {
+                        if out_aborted.load(Ordering::Relaxed) || cancelled() {
+                            out_aborted.store(true, Ordering::Relaxed);
+                            return Vec::new();
+                        }
+                        let mut dirs: HashMap<u32, String> = HashMap::new();
+                        let drive_root = format!("{}:", self.drive.to_ascii_lowercase());
+                        let mut v = Vec::with_capacity(chunk.len());
+                        for &i in chunk.iter() {
+                            let r = &self.recs[i as usize];
+                            let parent = r.parent;
+                            let dir = dirs.entry(parent).or_insert_with(|| match self.first.get(parent as usize) {
+                                Some(&p) if p != NONE && parent != ROOT_RECORD => self.build_path(p as usize, true),
+                                _ => drive_root.clone(),
+                            });
+                            let lower = self.lower(i as usize);
+                            let mut path = String::with_capacity(dir.len() + 1 + lower.len());
+                            path.push_str(dir);
+                            path.push('\\');
+                            path.push_str(lower);
+                            v.push((path, i));
+                        }
+                        v
+                    })
+                    .collect();
+                if out_aborted.load(Ordering::Relaxed) || cancelled() {
+                    return None;
+                }
+                keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                if !asc {
+                    keyed.reverse();
+                }
+                Some(keyed)
+            };
+            if ff {
+                let (d, f) = rayon::join(|| build_paths(2), || build_paths(1));
+                let mut out: Vec<u32> = d?.into_iter().map(|k| k.1).collect();
+                let dc = out.len();
+                out.extend(f?.into_iter().map(|k| k.1));
+                (out, dc)
+            } else {
+                (build_paths(0)?.into_iter().map(|k| k.1).collect(), 0)
+            }
         } else if matches!(sort, SortKey::Ext) {
-            // the key read once per entry, not twice per comparison; its first 8 bytes packed big-endian into an
-            // integer that orders like the string, so most comparisons never touch the names
-            let mut keyed: Vec<(u64, &str, u32)> = m
-                .par_iter()
-                .map(|&i| {
-                    let e = self.ext(i as usize);
-                    let mut b = [0u8; 8];
-                    let n = e.len().min(8);
-                    b[..n].copy_from_slice(&e.as_bytes()[..n]);
-                    (u64::from_be_bytes(b), e, i)
-                })
-                .collect();
-            keyed.par_sort_unstable();
-            m = keyed.into_iter().map(|k| k.2).collect();
+            let sort_ext = |want_flag: u8| -> Option<Vec<u32>> {
+                let mut keyed: Vec<(u64, &str, u32)> = (0..self.recs.len() as u32)
+                    .into_par_iter()
+                    .filter(|&i| if want_flag == 0 { keep(i) } else { flags[i as usize] == want_flag })
+                    .map(|i| {
+                        let e = self.ext(i as usize);
+                        let mut b = [0u8; 8];
+                        let n = e.len().min(8);
+                        b[..n].copy_from_slice(&e.as_bytes()[..n]);
+                        (u64::from_be_bytes(b), e, i)
+                    })
+                    .collect();
+                if cancelled() {
+                    return None;
+                }
+                keyed.par_sort_unstable();
+                if !asc {
+                    keyed.reverse();
+                }
+                Some(keyed.into_iter().map(|k| k.2).collect())
+            };
+            if ff {
+                let (d, f) = rayon::join(|| sort_ext(2), || sort_ext(1));
+                let mut out = d?;
+                let dc = out.len();
+                out.extend(f?);
+                (out, dc)
+            } else {
+                (sort_ext(0)?, 0)
+            }
         } else {
-            let mut keyed: Vec<(i64, u32)> = m.par_iter().map(|&i| (self.num_key(i as usize, sort), i)).collect();
-            keyed.par_sort_unstable();
-            m = keyed.into_iter().map(|k| k.1).collect();
+            let sort_num = |want_flag: u8| -> Option<Vec<u32>> {
+                let mut keyed: Vec<(i64, u32)> = (0..self.recs.len() as u32)
+                    .into_par_iter()
+                    .filter(|&i| if want_flag == 0 { keep(i) } else { flags[i as usize] == want_flag })
+                    .map(|i| (self.num_key(i as usize, sort), i))
+                    .collect();
+                if cancelled() {
+                    return None;
+                }
+                keyed.par_sort_unstable();
+                if !asc {
+                    keyed.reverse();
+                }
+                Some(keyed.into_iter().map(|k| k.1).collect())
+            };
+            if ff {
+                let (d, f) = rayon::join(|| sort_num(2), || sort_num(1));
+                let mut out = d?;
+                let dc = out.len();
+                out.extend(f?);
+                (out, dc)
+            } else {
+                (sort_num(0)?, 0)
+            }
+        };
+        if cancelled() {
+            return None;
         }
-        if !asc {
-            m.reverse();
-        }
-        if ff {
-            // stable split: folders and folder shortcuts first, each group keeping the column order. O(n), so the
-            // presorted name order still serves folders-first searches without a full sort.
-            let mut dirs: Vec<u32> = m.par_iter().copied().filter(|&i| flags[i as usize] == 2).collect();
-            dirs.par_extend(m.par_iter().copied().filter(|&i| flags[i as usize] == 1));
-            m = dirs;
-        }
-        m
+        Some((m, dir_count))
     }
 
     /// Merge name-sorted `tail` into name-sorted `head`: a binary search per tail entry, so a few thousand new
@@ -1015,7 +1209,7 @@ impl SearchIndex {
     }
 
     /// Listed with the folders when they're grouped first: a folder, or a shortcut to one.
-    fn folder_like(&self, i: usize) -> bool {
+    pub(crate) fn folder_like(&self, i: usize) -> bool {
         self.recs[i].is_dir() || (self.is_lnk(i) && self.lnk_to_folder(i))
     }
 
@@ -1023,14 +1217,56 @@ impl SearchIndex {
         !self.recs[i].is_dir() && self.lower(i).ends_with(".lnk")
     }
 
+    /// Compare entry `i` in `self` against entry `j` in `other` by the column key ONLY
+    /// (ignoring `folders_first`, which [`ViewOrder::Split`] tracks via `dir_count` so no
+    /// `folder_like`/`lnk_to_folder` lookups are ever needed while merging or paging).
+    pub(crate) fn cmp_col(&self, i: u32, other: &SearchIndex, j: u32, opts: &SearchOptions) -> std::cmp::Ordering {
+        let (a, b) = (i as usize, j as usize);
+        let ord = match opts.sort {
+            SortKey::Name => name_cmp(self.lower(a), other.lower(b)),
+            SortKey::Path => {
+                let da = self.drive.to_ascii_lowercase();
+                let db = other.drive.to_ascii_lowercase();
+                da.cmp(&db).then_with(|| self.build_path(a, true).cmp(&other.build_path(b, true)))
+            }
+            SortKey::Ext => self.ext(a).cmp(other.ext(b)),
+            s => self.num_key(a, s).cmp(&other.num_key(b, s)),
+        };
+        if opts.ascending { ord } else { ord.reverse() }
+    }
+
+    /// Compare entry `i` in `self` against entry `j` in `other` for multi-volume merging,
+    /// matching [`Self::ranked_cancellable`]'s ordering without allocating [`Hit`]s.
+    pub(crate) fn cmp_entry(&self, i: u32, other: &SearchIndex, j: u32, opts: &SearchOptions) -> std::cmp::Ordering {
+        let (a, b) = (i as usize, j as usize);
+        if opts.folders_first {
+            let ga = self.folder_like(a);
+            let gb = other.folder_like(b);
+            if ga != gb {
+                return gb.cmp(&ga);
+            }
+        }
+        self.cmp_col(i, other, j, opts)
+    }
+
+    /// Key for `distinct:field` without constructing a full [`Hit`] or path.
+    pub(crate) fn dedup_key(&self, i: u32, field: &str) -> String {
+        let i = i as usize;
+        match field {
+            "ext" => self.ext(i).to_string(),
+            "size" => size_key(&self.recs[i]).to_string(),
+            _ => self.lower(i).to_string(),
+        }
+    }
+
     /// Whether a .lnk points at a folder, read from the link's header once per (file, modified time).
     // ponytail: cache never drops deleted links (a few bytes each); prune on rescan if it ever matters
     fn lnk_to_folder(&self, i: usize) -> bool {
-        static CACHE: std::sync::OnceLock<parking_lot::Mutex<HashMap<(char, u32, u32), bool>>> = std::sync::OnceLock::new();
+        static CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<(char, u32, u32), bool>>> = std::sync::OnceLock::new();
         let r = &self.recs[i];
         let key = (self.drive, r.record, r.mtime);
         let cache = CACHE.get_or_init(Default::default);
-        if let Some(&v) = cache.lock().get(&key) {
+        if let Some(&v) = cache.read().get(&key) {
             return v;
         }
         // never open an online-only cloud file: reading it would download it
@@ -1040,7 +1276,7 @@ impl SearchIndex {
             std::fs::File::open(self.build_path(i, false)).and_then(|mut f| f.read_exact(&mut head)).is_ok()
                 && lnk_header_is_folder(&head)
         };
-        cache.lock().insert(key, v);
+        cache.write().insert(key, v);
         v
     }
 
@@ -1817,6 +2053,14 @@ mod tests {
         assert!(list(r#"child:"D:\users""#).is_empty());
         // Home: the listed folders themselves, found without building paths
         assert_eq!(list(r#"parent:"C:\Users\x" | parent:"C:\users\sub\x" | parent:"C:\nope\x""#), ["Users", "sub"]);
+        // Descendant fast path: excludes the folder itself and matches nested files/folders at any depth
+        assert_eq!(list(r#"descendant:"C:\users""#), ["a.txt", "c.txt", "sub"]);
+        assert_eq!(list(r#"descendant:"C:\Users\sub""#), ["c.txt"]);
+        assert!(list(r#"descendant:"D:\users""#).is_empty());
+        assert!(list(r#"descendant:"C:\nope""#).is_empty());
+        // Listing dirs recognizes descendant: so Catalog caches it across unrelated disk churn
+        let dm = Matcher::compile(&SearchOptions { query: r#"descendant:"C:\Users""#.into(), ..SearchOptions::default() }).unwrap();
+        assert_eq!(idx.listing_dirs(&dm), Some(vec![50]));
     }
 
     #[test]

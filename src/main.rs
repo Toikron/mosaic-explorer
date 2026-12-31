@@ -365,16 +365,27 @@ fn by_disk_date(a: &SearchArgs, offset: usize, limit: usize, h: &backend::Search
         *LAST.lock() = Some(l.clone());
         l
     });
-    application::SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(offset).take(limit).cloned().collect(), error, capped: false, stamp }
+    application::SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(offset).take(limit).cloned().collect(), error, capped: false, stamp, cancelled: false }
 }
 
 fn find(a: &SearchArgs, offset: usize, limit: usize, h: &backend::SearchHandle) -> application::SearchResult {
+    find_slot(a, offset, limit, h, None, None)
+}
+
+fn find_slot(
+    a: &SearchArgs,
+    offset: usize,
+    limit: usize,
+    h: &backend::SearchHandle,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    slot: Option<(u64, u64)>,
+) -> application::SearchResult {
     let q = match a.q.trim() {
         "home:" => Some(home_query()),
         _ => None,
     };
     if let Some(q) = q {
-        return h.search(&options(&SearchArgs { q, ..a.clone() }, offset, limit));
+        return h.search_slot(&options(&SearchArgs { q, ..a.clone() }, offset, limit), slot, cancel);
     }
     if let Some(r) = direct::find(&a.q, &options(a, offset, limit)) {
         return r; // a share, Linux, a stick: the index doesn't hold it
@@ -390,7 +401,7 @@ fn find(a: &SearchArgs, offset: usize, limit: usize, h: &backend::SearchHandle) 
         if folder_listing && matches!(a.sort.as_str(), "created" | "accessed") {
             return by_disk_date(a, offset, limit, h);
         }
-        return h.search(&options(a, offset, limit));
+        return h.search_slot(&options(a, offset, limit), slot, cancel);
     }
     if a.tags || fieldq.is_some() {
         metadata::sync(h.clone());
@@ -461,7 +472,7 @@ fn find(a: &SearchArgs, offset: usize, limit: usize, h: &backend::SearchHandle) 
         *LAST.lock() = Some((key, hits.clone(), error.clone()));
         (hits, error)
     });
-    application::SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(offset).take(limit).cloned().collect(), error, capped: false, stamp: None }
+    application::SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(offset).take(limit).cloned().collect(), error, capped: false, stamp: None, cancelled: false }
 }
 
 fn ext_of(name: &str) -> Option<String> {

@@ -436,8 +436,8 @@ pub(crate) fn status_text(win: WinId) -> String {
         return m;
     }
     let Some(id) = state::focus_of(win) else { return String::new() };
-    // Group by's headings aren't items
-    let (matches, error) = state::results().with(|r| r.0.get(&id).map(|r| (r.matches - r.groups, r.error.clone())).unwrap_or_default());
+    // Group by's headings aren't items; read `gen` so status refreshes when an async page lands
+    let (matches, error, _gen) = state::results().with(|r| r.0.get(&id).map(|r| (r.matches - r.groups, r.error.clone(), r.gen)).unwrap_or_default());
     let ix = search::index();
     let items = |n: usize| crate::i18n::t_count("item", n as i64, &num(n));
     let mut s = items(matches);
@@ -471,7 +471,7 @@ pub(crate) fn status_text(win: WinId) -> String {
     let sel = state::lists().with(|l| l.0.get(&id).map(|l| (l.sel.clone(), l.count())).unwrap_or_default());
     let n = sel.1 - untracked(|| search::heads_in(id, &sel.0));
     if n == 1 {
-        if let Some(r) = untracked(|| sel.0.iter().flat_map(|&(a, b)| a..=b).find_map(|i| search::row_at(id, i).filter(|r| !r.head))) {
+        if let Some(r) = untracked(|| sel.0.iter().flat_map(|&(a, b)| a..=b).find_map(|i| search::row_shown(id, i).filter(|r| !r.head))) {
             if !r.size_s.is_empty() {
                 s += &t("status.size").replace("{size}", &r.size_s);
             }
